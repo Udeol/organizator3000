@@ -8,17 +8,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use orgzr_kit::rusqlite::Connection;
-use orgzr_kit::{Id, Manifest, PlugCtx};
+use orgzr_kit::{Id, Manifest, Plug, PlugCtx};
 
 pub use error::{CoreError, Result, VersionLabel};
 pub use orgzr_kit as kit;
 pub use orgzr_mealz as mealz;
 
-use mealz::MealzPlug;
+use mealz::{Mealz, MealzPlug};
 
-/// Manifests of the plugs whose data lives in the database.
-/// Mealz is still in memory: it joins this list when it moves to SQLite.
-const PLUGS: &[&Manifest] = &[];
+/// Every plug of the app. The test suite runs all migration rules on each of them.
+const PLUGS: &[&Manifest] = &[&MealzPlug::MANIFEST];
 
 /// Internal tables of the core, created before any plug migration.
 const CORE_SCHEMA: &str = "
@@ -46,8 +45,6 @@ pub struct Core {
     conn: Connection,
     device_id: Id,
     newer_schema: Vec<&'static str>,
-    // Still in memory, moves to SQLite in the next step.
-    pub mealz: MealzPlug,
 }
 
 impl Core {
@@ -85,7 +82,6 @@ impl Core {
             conn,
             device_id,
             newer_schema,
-            mealz: MealzPlug::new(),
         })
     }
 
@@ -98,6 +94,11 @@ impl Core {
     /// normally but ignore the newer additions; clients may suggest updating.
     pub fn plugs_on_newer_schema(&self) -> &[&'static str] {
         &self.newer_schema
+    }
+
+    /// Meal cards, ideas and plans.
+    pub fn mealz(&mut self) -> Mealz<'_> {
+        Mealz::new(self.ctx())
     }
 
     /// Context handed to plugs.

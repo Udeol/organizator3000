@@ -1,52 +1,336 @@
-use clap::{Parser, Subcommand};
-use orgzr_core::Core;
-use std::collections::HashSet;
+//! Developer CLI to exercise the orgzr core. Not the end-user interface.
 
-/// A modular assistant to organize your daily chaos.
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use orgzr_core::Core;
+use orgzr_core::mealz::{
+    BatchMode, Card, CardFilters, CardPatch, FilterMode, Ingredient, NewCard, Plan,
+    PlanConstraints, PlanKind,
+};
+use rand::SeedableRng;
+use rand::rngs::StdRng;
+
+/// A modular assistant to organize your daily chaos (developer CLI).
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Cli {
+    /// Database file. Defaults to $ORGZR_DB, then the platform data directory.
+    #[arg(long, global = true)]
+    db: Option<PathBuf>,
+
+    /// Print diagnostics (database path, device, schema state) to stderr.
+    #[arg(short, long, global = true)]
+    verbose: bool,
+
     #[command(subcommand)]
-    command: Commands,
+    command: Command,
 }
 
 #[derive(Subcommand, Debug)]
-enum Commands {
-    /// Commands for the Mealz plug.
-    Mealz(MealzArgs),
-}
-
-#[derive(Parser, Debug)]
-struct MealzArgs {
+enum Command {
+    /// Meal cards, ideas and plans.
     #[command(subcommand)]
-    command: MealzCommands,
+    Mealz(MealzCommand),
 }
 
 #[derive(Subcommand, Debug)]
-enum MealzCommands {
-    /// Add a new meal card.
+enum MealzCommand {
+    /// Add a meal card.
     Add {
-        /// The name of the meal.
         name: String,
-
-        /// A comma-separated list of tags.
-        #[arg(short, long)]
-        tags: Option<String>,
-
-        /// A comma-separated list of ingredients.
-        #[arg(short, long)]
-        ingredients: Option<String>,
-
-        /// How many meals one cooking session can cover (default: 1).
-        #[arg(short, long)]
-        batch: Option<u8>,
+        #[command(flatten)]
+        fields: CardFields,
+        /// Mark as joker (leftovers, eating out...): fills plans, never listed as idea.
+        #[arg(long)]
+        joker: bool,
     },
-    /// List all existing meal cards.
+    /// List meal cards.
     List,
+    /// Show one card (ID or its last characters).
+    Show { id: String },
+    /// Change a card. Tags and ingredients, when given, replace the current ones.
+    Edit {
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        fields: CardFields,
+        #[arg(long)]
+        joker: Option<bool>,
+    },
+    /// Delete a card.
+    Rm { id: String },
+    /// Draw meal ideas from the cards.
+    Ideas(IdeasArgs),
+    /// Show a saved plan (latest by default).
+    Plan { id: Option<String> },
+}
+
+#[derive(Args, Debug)]
+struct CardFields {
+    /// Comma-separated tags.
+    #[arg(short, long)]
+    tags: Option<String>,
+    /// Comma-separated ingredients, each optionally `name:quantity`
+    /// (e.g. "carrots, tomatoes:3, flour:500 g").
+    #[arg(short, long)]
+    ingredients: Option<String>,
+    /// How many meals one cooking session covers.
+    #[arg(short, long)]
+    batch: Option<u8>,
+}
+
+#[derive(Args, Debug)]
+struct IdeasArgs {
+    /// Number of meals to plan for.
+    #[arg(short = 'n', long, default_value_t = 7)]
+    meals: u8,
+    /// Only cards with these tags (comma-separated).
+    #[arg(short, long)]
+    tags: Option<String>,
+    /// Require all tags instead of any.
+    #[arg(long)]
+    all_tags: bool,
+    /// Only cards with these ingredients (comma-separated).
+    #[arg(short, long)]
+    ingredients: Option<String>,
+    /// Require all ingredients instead of any.
+    #[arg(long)]
+    all_ingredients: bool,
+    /// Only cards whose name contains this text.
+    #[arg(long)]
+    name: Option<String>,
+    /// Let jokers take slots (they are still not listed as ideas).
+    #[arg(long)]
+    jokers: bool,
+    #[arg(long, value_enum, default_value_t = Batch::Allow)]
+    batch: Batch,
+    /// Allow the same meal twice in a row.
+    #[arg(long)]
+    allow_consecutive: bool,
+    /// Max times one card may be drawn (0 = no limit).
+    #[arg(long, default_value_t = 0)]
+    max_repeats: u8,
+    /// Seed for a reproducible draw.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Save the ideas as a plan.
+    #[arg(long)]
+    save: bool,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum Batch {
+    Allow,
+    Only,
+    Prevent,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn run(cli: Cli) -> AnyResult<()> {
+    let path = db_path(cli.db)?;
+    let mut core = Core::open(&path)?;
+    if cli.verbose {
+        eprintln!("[debug] database: {}", path.display());
+        eprintln!("[debug] device: {}", core.device_id());
+    }
+    for plug in core.plugs_on_newer_schema() {
+        eprintln!(
+            "Warning: plug '{plug}' was migrated by a newer app version; newer data is ignored."
+        );
+    }
+    match cli.command {
+        Command::Mealz(command) => mealz(&mut core, command),
+    }
+}
+
+/// `--db`, then `$ORGZR_DB`, then the platform data directory
+/// (`~/Library/Application Support/orgzr/orgzr.db` on macOS).
+fn db_path(flag: Option<PathBuf>) -> AnyResult<PathBuf> {
+    if let Some(path) = flag.or_else(|| std::env::var_os("ORGZR_DB").map(PathBuf::from)) {
+        return Ok(path);
+    }
+    let dirs = directories::ProjectDirs::from("", "", "orgzr")
+        .ok_or("cannot find a data directory; pass --db")?;
+    std::fs::create_dir_all(dirs.data_dir())?;
+    Ok(dirs.data_dir().join("orgzr.db"))
+}
+
+fn mealz(core: &mut Core, command: MealzCommand) -> AnyResult<()> {
+    let mut mealz = core.mealz();
+    match command {
+        MealzCommand::Add {
+            name,
+            fields,
+            joker,
+        } => {
+            let card = mealz.add_card(NewCard {
+                joker,
+                max_batch_size: fields.batch.unwrap_or(1),
+                tags: fields.tags.as_deref().map(parse_list).unwrap_or_default(),
+                ingredients: fields
+                    .ingredients
+                    .as_deref()
+                    .map(parse_ingredients)
+                    .unwrap_or_default(),
+                ..NewCard::new(name)
+            })?;
+            println!("Added [{}] {}", card.id.short(), card.name);
+        }
+        MealzCommand::List => {
+            let cards = mealz.list_cards()?;
+            if cards.is_empty() {
+                println!("No meal cards yet.");
+            }
+            for card in cards {
+                println!("{}", card_line(&card));
+            }
+        }
+        MealzCommand::Show { id } => {
+            let card = mealz.get_card(mealz.resolve_card(&id)?)?;
+            print_card(&card);
+        }
+        MealzCommand::Edit {
+            id,
+            name,
+            fields,
+            joker,
+        } => {
+            let id = mealz.resolve_card(&id)?;
+            let card = mealz.update_card(
+                id,
+                CardPatch {
+                    name,
+                    joker,
+                    max_batch_size: fields.batch,
+                    tags: fields.tags.as_deref().map(parse_list),
+                    ingredients: fields.ingredients.as_deref().map(parse_ingredients),
+                },
+            )?;
+            print_card(&card);
+        }
+        MealzCommand::Rm { id } => {
+            let card = mealz.remove_card(mealz.resolve_card(&id)?)?;
+            println!("Deleted [{}] {}", card.id.short(), card.name);
+        }
+        MealzCommand::Ideas(args) => {
+            let constraints = constraints(&args);
+            let mut rng = match args.seed {
+                Some(seed) => StdRng::seed_from_u64(seed),
+                None => StdRng::from_os_rng(),
+            };
+            let ideas = mealz.generate_ideas(&constraints, &mut rng)?;
+            for warning in &ideas.warnings {
+                eprintln!("Note: {warning}");
+            }
+            for card in &ideas.cards {
+                println!("{}", card_line(card));
+            }
+            if ideas.cards.is_empty() {
+                println!("No ideas (only jokers were drawn).");
+            } else if args.save {
+                let plan = mealz.save_ideas(&ideas.cards)?;
+                println!("Saved as plan [{}]", plan.id.short());
+            }
+        }
+        MealzCommand::Plan { id } => {
+            let plan = match id {
+                Some(id) => Some(mealz.get_plan(mealz.resolve_plan(&id)?)?),
+                None => mealz.latest_plan()?,
+            };
+            match plan {
+                Some(plan) => print_plan(&plan),
+                None => println!("No saved plan yet (use `mealz ideas --save`)."),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn constraints(args: &IdeasArgs) -> PlanConstraints {
+    let mode = |all: bool| {
+        if all {
+            FilterMode::All
+        } else {
+            FilterMode::Any
+        }
+    };
+    PlanConstraints {
+        number_of_meals: args.meals,
+        filters: CardFilters {
+            name_contains: args.name.clone().unwrap_or_default(),
+            tags: args.tags.as_deref().map(parse_list).unwrap_or_default(),
+            tag_mode: mode(args.all_tags),
+            ingredients: args
+                .ingredients
+                .as_deref()
+                .map(parse_list)
+                .unwrap_or_default(),
+            ingredient_mode: mode(args.all_ingredients),
+            allow_jokers: args.jokers,
+            batch_mode: match args.batch {
+                Batch::Allow => BatchMode::Allow,
+                Batch::Only => BatchMode::Only,
+                Batch::Prevent => BatchMode::Prevent,
+            },
+        },
+        no_consecutive: !args.allow_consecutive,
+        max_repeats_per_plan: args.max_repeats,
+    }
+}
+
+fn card_line(card: &Card) -> String {
+    let mut line = format!("[{}] {}", card.id.short(), card.name);
+    if card.joker {
+        line.push_str(" (joker)");
+    }
+    if card.max_batch_size > 1 {
+        line.push_str(&format!(" x{}", card.max_batch_size));
+    }
+    if !card.tags.is_empty() {
+        let tags: Vec<&str> = card.tags.iter().map(String::as_str).collect();
+        line.push_str(&format!("  #{}", tags.join(" #")));
+    }
+    line
+}
+
+fn print_card(card: &Card) {
+    println!("{}", card_line(card));
+    for ingredient in &card.ingredients {
+        match &ingredient.quantity {
+            Some(quantity) => println!("  - {} ({quantity})", ingredient.name),
+            None => println!("  - {}", ingredient.name),
+        }
+    }
+}
+
+fn print_plan(plan: &Plan) {
+    let what = match plan.kind {
+        PlanKind::Ideas => "ideas",
+        PlanKind::Weekly => "weekly plan",
+    };
+    println!("Plan [{}]: {} {what}", plan.id.short(), plan.cards.len());
+    for card in &plan.cards {
+        println!("  {}", card_line(card));
+    }
 }
 
 /// Splits a comma-separated list, trimming whitespace and dropping empty items.
-fn parse_list(s: &str) -> HashSet<String> {
+fn parse_list(s: &str) -> Vec<String> {
     s.split(',')
         .map(str::trim)
         .filter(|item| !item.is_empty())
@@ -54,56 +338,46 @@ fn parse_list(s: &str) -> HashSet<String> {
         .collect()
 }
 
-fn main() {
-    let cli = Cli::parse();
-    // Meal cards are still in memory: nothing is persisted between runs yet.
-    let mut core = match Core::open_in_memory() {
-        Ok(core) => core,
-        Err(e) => {
-            eprintln!("❌ Error: {}", e);
-            std::process::exit(1);
-        }
-    };
-
-    match cli.command {
-        Commands::Mealz(args) => match args.command {
-            MealzCommands::Add {
-                name,
-                tags,
-                ingredients,
-                batch,
-            } => {
-                // Parse comma-separated strings into HashSets
-                let tags_set = tags.as_deref().map(parse_list).unwrap_or_default();
-                let ingredients_set = ingredients.as_deref().map(parse_list).unwrap_or_default();
-
-                match core.mealz.add_card(name, tags_set, ingredients_set, batch) {
-                    Ok(card) => println!(
-                        "✅ Card '{}' (ID: {}) created successfully.",
-                        card.name, card.id
-                    ),
-                    Err(e) => eprintln!("❌ Error: {}", e),
-                }
-                // In a real application, we would save the state of the core to a database here.
+/// Parses "carrots, tomatoes:3, flour:500 g" (quantity after the first colon).
+fn parse_ingredients(s: &str) -> Vec<Ingredient> {
+    parse_list(s)
+        .into_iter()
+        .map(|item| match item.split_once(':') {
+            Some((name, quantity)) if !quantity.trim().is_empty() => {
+                Ingredient::with_quantity(name.trim(), quantity.trim())
             }
-            MealzCommands::List => {
-                let cards = core.mealz.list_cards();
-                if cards.is_empty() {
-                    println!("No meal cards found.");
-                } else {
-                    println!("--- Meal Card Library ---");
-                    for card in cards {
-                        println!("[{}] {}", card.id, card.name);
-                        // To display HashSet content nicely, we can iterate and join
-                        let tags_str: Vec<String> = card.tags.iter().cloned().collect();
-                        let ingredients_str: Vec<String> =
-                            card.ingredients.iter().cloned().collect();
-                        println!("  Tags: {}", tags_str.join(", "));
-                        println!("  Ingredients: {}", ingredients_str.join(", "));
-                        println!("-------------------------");
-                    }
-                }
-            }
-        },
+            Some((name, _)) => Ingredient::new(name.trim()),
+            None => Ingredient::new(item),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lists() {
+        assert_eq!(parse_list(" a, b ,,c "), ["a", "b", "c"]);
+        assert!(parse_list("").is_empty());
+    }
+
+    #[test]
+    fn parses_ingredients_with_optional_quantity() {
+        assert_eq!(
+            parse_ingredients("carrots, tomatoes:3, flour: 500 g, salt:"),
+            vec![
+                Ingredient::new("carrots"),
+                Ingredient::with_quantity("tomatoes", "3"),
+                Ingredient::with_quantity("flour", "500 g"),
+                Ingredient::new("salt"),
+            ]
+        );
+    }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
     }
 }

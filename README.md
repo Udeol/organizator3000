@@ -26,9 +26,16 @@ Design decisions and roadmap: [docs/architecture.md](docs/architecture.md).
 
 ## Usage
 
-The CLI is a developer tool to exercise the core. Data is not persisted yet.
+The CLI (`orgzr`) is a developer tool to exercise the core, not the end-user app.
+Data lives in a SQLite file: `--db <path>`, else `$ORGZR_DB`, else the platform data
+directory (`~/Library/Application Support/orgzr/orgzr.db` on macOS).
 
 ```bash
-cargo run -p orgzr-cli -- mealz add "Ratatouille" -t veggie,summer -i courgette,tomato -b 3
+cargo run -p orgzr-cli -- mealz add "Ratatouille" -t veggie,summer -i "courgette, tomatoes:3" -b 3
 cargo run -p orgzr-cli -- mealz list
+cargo run -p orgzr-cli -- mealz ideas -n 5 --save
+cargo run -p orgzr-cli -- mealz plan
 ```
+
+IDs are shown by their last 8 characters; commands accept any unique ending (4+ chars).
+Add `-v` for diagnostics.

@@ -100,7 +100,20 @@ Sync is not built yet, but the data model must not block it:
 - each row carries `updated_at` and the originating device ID;
 - deletes are soft (tombstones), so they can propagate to other devices.
 
-### Sync: peer-to-peer, no server
+### Sync: peer-to-peer, no server, on demand
+Sync is a deliberate snapshot reconciliation, not a continuous stream: household
+members decide to reconcile some plugs (typically meals and shopping) and press a
+button on both devices. Between two syncs, each device edits offline, so merges must
+handle many concurrent edits.
+
+Merge granularity is the column: the kit will maintain a per-column clock table
+(table, row id, column, `updated_at`, device id), so if one device renames a card
+while the other toggles `joker`, both edits survive. Adding it is additive (minor
+version) and is part of the sync work.
+
+Ingredient order is not meaningful, so concurrent reorderings need no special care
+(last writer wins on `position`).
+
 Devices discover each other (typically on the same local network, app open on both:
 mobile OSes do not allow background discovery) and exchange data for the plugs whose
 policy allows it. Candidate building blocks, to be re-evaluated when we get there:
@@ -126,7 +139,13 @@ Meals and shopping follow how people actually cook and shop:
 - a shopping item is a name, an optional quantity, a checked flag and an origin
   (manual or from a meal plan);
 - jokers are a typed field, not a magic tag;
-- a meal slot is a (weekday, meal kind) pair, not a fixed enum of 14 variants.
+- a meal slot is a (weekday, meal kind) pair, not a fixed enum of 14 variants;
+- tags and ingredients are child rows, not lists in a column, so concurrent edits on
+  two devices merge row by row;
+- meal ideas and weekly plans are separate features sharing the plan tables
+  (`kind` = `ideas` or `weekly`); only ideas are generated so far;
+- later, an ingredient quantity may get a measure: a number without unit, grams, or
+  free text (today's behaviour). This is an additive change (minor version).
 
 ### Errors are typed
 Each crate exposes its own error type (`thiserror`), so clients can react per error kind.

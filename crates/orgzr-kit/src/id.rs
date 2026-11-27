@@ -20,6 +20,21 @@ impl Id {
     pub fn as_uuid(&self) -> &Uuid {
         &self.0
     }
+
+    /// Creation time embedded in the ID (unix milliseconds), if it is a UUIDv7.
+    pub fn created_at_ms(&self) -> Option<i64> {
+        self.0.get_timestamp().map(|ts| {
+            let (secs, nanos) = ts.to_unix();
+            secs as i64 * 1000 + (nanos / 1_000_000) as i64
+        })
+    }
+
+    /// Last 8 hex digits: the random end of the ID, handy as a short display form.
+    /// (The start of a UUIDv7 is a timestamp, so IDs created close together share it.)
+    pub fn short(&self) -> String {
+        let s = self.0.simple().to_string();
+        s[s.len() - 8..].to_string()
+    }
 }
 
 impl Default for Id {
