@@ -7,6 +7,7 @@ mod context;
 mod id;
 mod meta;
 mod plug;
+pub mod rows;
 mod version;
 
 pub use context::PlugCtx;

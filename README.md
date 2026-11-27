@@ -35,6 +35,9 @@ cargo run -p orgzr-cli -- mealz add "Ratatouille" -t veggie,summer -i "courgette
 cargo run -p orgzr-cli -- mealz list
 cargo run -p orgzr-cli -- mealz ideas -n 5 --save
 cargo run -p orgzr-cli -- mealz plan
+cargo run -p orgzr-cli -- shop from-plan          # ingredients of the latest plan
+cargo run -p orgzr-cli -- shop add milk -q "2 L"
+cargo run -p orgzr-cli -- shop list
 ```
 
 IDs are shown by their last 8 characters; commands accept any unique ending (4+ chars).

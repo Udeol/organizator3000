@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
+use orgzr_kit::rows::{self, tombstone};
 use orgzr_kit::rusqlite::{Connection, OptionalExtension, Transaction, params};
 use orgzr_kit::{Id, PlugCtx, now_ms};
 use rand::Rng;
@@ -110,7 +111,11 @@ impl<'a> Mealz<'a> {
 
     /// Finds a live card from the end of its ID (see [`Id::short`]) or the full ID.
     pub fn resolve_card(&self, id_or_suffix: &str) -> Result<Id> {
-        resolve(self.ctx.conn(), "meal_card", id_or_suffix)
+        Ok(rows::resolve_id(
+            self.ctx.conn(),
+            "meal_card",
+            id_or_suffix,
+        )?)
     }
 
     // --- Plans ---
@@ -198,7 +203,11 @@ impl<'a> Mealz<'a> {
     }
 
     pub fn resolve_plan(&self, id_or_suffix: &str) -> Result<Id> {
-        resolve(self.ctx.conn(), "meal_plan", id_or_suffix)
+        Ok(rows::resolve_id(
+            self.ctx.conn(),
+            "meal_plan",
+            id_or_suffix,
+        )?)
     }
 }
 
@@ -287,17 +296,6 @@ fn insert_ingredient(
             ingredient.quantity,
             position as i64
         ],
-    )?;
-    Ok(())
-}
-
-fn tombstone(tx: &Transaction, table: &str, id: Id, device: Id) -> Result<()> {
-    tx.execute(
-        &format!(
-            "UPDATE {table} SET deleted = 1, updated_at = MAX(?2, updated_at + 1), device_id = ?3
-             WHERE id = ?1"
-        ),
-        params![id, now_ms(), device],
     )?;
     Ok(())
 }
@@ -422,36 +420,4 @@ fn load_card(conn: &Connection, id: Id, include_deleted: bool) -> Result<Option<
         tags,
         ingredients,
     }))
-}
-
-fn resolve(conn: &Connection, table: &str, id_or_suffix: &str) -> Result<Id> {
-    let needle = id_or_suffix.trim().to_lowercase();
-    if let Ok(id) = needle.parse::<Id>() {
-        let live: Option<i64> = conn
-            .query_row(
-                &format!("SELECT 1 FROM {table} WHERE id = ?1 AND deleted = 0"),
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        return live
-            .map(|_| id)
-            .ok_or_else(|| MealzError::NotFound(id_or_suffix.to_string()));
-    }
-    if needle.len() < 4 || !needle.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(MealzError::InvalidInput(format!(
-            "'{id_or_suffix}' is not an ID (give at least its last 4 characters)"
-        )));
-    }
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id FROM {table} WHERE deleted = 0 AND replace(id, '-', '') LIKE '%' || ?1"
-    ))?;
-    let matches: Vec<Id> = stmt
-        .query_map([&needle], |row| row.get(0))?
-        .collect::<std::result::Result<_, _>>()?;
-    match matches.as_slice() {
-        [id] => Ok(*id),
-        [] => Err(MealzError::NotFound(id_or_suffix.to_string())),
-        _ => Err(MealzError::AmbiguousId(id_or_suffix.to_string())),
-    }
 }

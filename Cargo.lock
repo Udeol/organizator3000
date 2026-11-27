@@ -350,6 +350,7 @@ version = "0.1.0"
 dependencies = [
  "orgzr-kit",
  "orgzr-mealz",
+ "orgzr-shopz",
  "tempfile",
  "thiserror",
 ]
@@ -359,6 +360,7 @@ name = "orgzr-kit"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "thiserror",
  "uuid",
 ]
 
@@ -368,6 +370,14 @@ version = "0.1.0"
 dependencies = [
  "orgzr-kit",
  "rand",
+ "thiserror",
+]
+
+[[package]]
+name = "orgzr-shopz"
+version = "0.1.0"
+dependencies = [
+ "orgzr-kit",
  "thiserror",
 ]
 

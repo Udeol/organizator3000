@@ -9,6 +9,7 @@ use orgzr_core::mealz::{
     BatchMode, Card, CardFilters, CardPatch, FilterMode, Ingredient, NewCard, Plan,
     PlanConstraints, PlanKind,
 };
+use orgzr_core::shopz::{Item, NewItem};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
@@ -33,6 +34,32 @@ enum Command {
     /// Meal cards, ideas and plans.
     #[command(subcommand)]
     Mealz(MealzCommand),
+    /// The shopping list.
+    #[command(subcommand)]
+    Shop(ShopCommand),
+}
+
+#[derive(Subcommand, Debug)]
+enum ShopCommand {
+    /// Add an item.
+    Add {
+        name: String,
+        /// Free-text quantity ("3", "500 g", "a bit").
+        #[arg(short, long)]
+        quantity: Option<String>,
+    },
+    /// Show the list (checked items last).
+    List,
+    /// Mark an item as bought.
+    Check { id: String },
+    /// Mark an item as not bought.
+    Uncheck { id: String },
+    /// Delete an item.
+    Rm { id: String },
+    /// Delete all checked items.
+    Clear,
+    /// Add the ingredients of a saved meal plan (latest by default).
+    FromPlan { plan: Option<String> },
 }
 
 #[derive(Subcommand, Debug)]
@@ -155,6 +182,7 @@ fn run(cli: Cli) -> AnyResult<()> {
     }
     match cli.command {
         Command::Mealz(command) => mealz(&mut core, command),
+        Command::Shop(command) => shop(&mut core, command),
     }
 }
 
@@ -259,6 +287,78 @@ fn mealz(core: &mut Core, command: MealzCommand) -> AnyResult<()> {
         }
     }
     Ok(())
+}
+
+fn shop(core: &mut Core, command: ShopCommand) -> AnyResult<()> {
+    match command {
+        ShopCommand::Add { name, quantity } => {
+            let item = core.shopz().add(NewItem::new(name, quantity))?;
+            println!("Added {}", item_line(&item));
+        }
+        ShopCommand::List => {
+            let items = core.shopz().list()?;
+            if items.is_empty() {
+                println!("The shopping list is empty.");
+            }
+            for item in items {
+                println!("{}", item_line(&item));
+            }
+        }
+        ShopCommand::Check { id } => {
+            let mut shopz = core.shopz();
+            let item = shopz.set_checked(shopz.resolve(&id)?, true)?;
+            println!("{}", item_line(&item));
+        }
+        ShopCommand::Uncheck { id } => {
+            let mut shopz = core.shopz();
+            let item = shopz.set_checked(shopz.resolve(&id)?, false)?;
+            println!("{}", item_line(&item));
+        }
+        ShopCommand::Rm { id } => {
+            let mut shopz = core.shopz();
+            let item = shopz.remove(shopz.resolve(&id)?)?;
+            println!("Deleted {}", item_line(&item));
+        }
+        ShopCommand::Clear => {
+            let removed = core.shopz().clear_checked()?;
+            println!("Removed {removed} checked item(s).");
+        }
+        ShopCommand::FromPlan { plan } => {
+            let plan_id = {
+                let mealz = core.mealz();
+                match plan {
+                    Some(plan) => mealz.resolve_plan(&plan)?,
+                    None => {
+                        mealz
+                            .latest_plan()?
+                            .ok_or("no saved plan yet (use `mealz ideas --save`)")?
+                            .id
+                    }
+                }
+            };
+            let report = core.plan_to_shopping(plan_id)?;
+            for item in &report.added {
+                println!("Added {}", item_line(item));
+            }
+            if !report.skipped.is_empty() {
+                println!("Already on the list: {}", report.skipped.join(", "));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn item_line(item: &Item) -> String {
+    let mut line = format!(
+        "[{}] {} {}",
+        item.id.short(),
+        if item.checked { "[x]" } else { "[ ]" },
+        item.name
+    );
+    if let Some(quantity) = &item.quantity {
+        line.push_str(&format!(" ({quantity})"));
+    }
+    line
 }
 
 fn constraints(args: &IdeasArgs) -> PlanConstraints {

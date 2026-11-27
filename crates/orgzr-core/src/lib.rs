@@ -13,11 +13,13 @@ use orgzr_kit::{Id, Manifest, Plug, PlugCtx};
 pub use error::{CoreError, Result, VersionLabel};
 pub use orgzr_kit as kit;
 pub use orgzr_mealz as mealz;
+pub use orgzr_shopz as shopz;
 
 use mealz::{Mealz, MealzPlug};
+use shopz::{ImportReport, NewItem, Shopz, ShopzPlug, Source};
 
 /// Every plug of the app. The test suite runs all migration rules on each of them.
-const PLUGS: &[&Manifest] = &[&MealzPlug::MANIFEST];
+const PLUGS: &[&Manifest] = &[&MealzPlug::MANIFEST, &ShopzPlug::MANIFEST];
 
 /// Internal tables of the core, created before any plug migration.
 const CORE_SCHEMA: &str = "
@@ -99,6 +101,24 @@ impl Core {
     /// Meal cards, ideas and plans.
     pub fn mealz(&mut self) -> Mealz<'_> {
         Mealz::new(self.ctx())
+    }
+
+    /// The shopping list.
+    pub fn shopz(&mut self) -> Shopz<'_> {
+        Shopz::new(self.ctx())
+    }
+
+    /// Adds the ingredients of a saved meal plan to the shopping list, skipping those
+    /// already on it and not yet checked.
+    pub fn plan_to_shopping(&mut self, plan_id: Id) -> Result<ImportReport> {
+        let plan = self.mealz().get_plan(plan_id)?;
+        let items: Vec<NewItem> = plan
+            .cards
+            .iter()
+            .flat_map(|card| &card.ingredients)
+            .map(|i| NewItem::new(i.name.clone(), i.quantity.clone()))
+            .collect();
+        Ok(self.shopz().import(&items, Source::MealPlan(plan.id))?)
     }
 
     /// Context handed to plugs.

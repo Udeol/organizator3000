@@ -24,10 +24,8 @@ pub enum MealzError {
     CardNotFound(String),
     #[error("plan {0} not found")]
     PlanNotFound(String),
-    #[error("nothing matches '{0}'")]
-    NotFound(String),
-    #[error("'{0}' matches several items: give more characters")]
-    AmbiguousId(String),
+    #[error(transparent)]
+    Lookup(#[from] orgzr_kit::rows::LookupError),
     #[error("unknown plan kind '{0}'")]
     UnknownPlanKind(String),
     #[error("no cards match the specified filters")]

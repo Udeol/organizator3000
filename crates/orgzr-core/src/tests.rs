@@ -669,3 +669,74 @@ fn foreign_key_violation_rolls_back_the_migration() {
         CoreError::ForeignKeyViolation { .. }
     ));
 }
+
+// --- Cross-plug features ---
+
+#[test]
+fn plan_ingredients_go_to_the_shopping_list() {
+    use crate::mealz::{Ingredient, NewCard};
+    use crate::shopz::{NewItem, Source};
+
+    let mut core = Core::open_in_memory().unwrap();
+    let chili = core
+        .mealz()
+        .add_card(NewCard {
+            ingredients: vec![
+                Ingredient::new("beans"),
+                Ingredient::with_quantity("tomatoes", "2"),
+            ],
+            ..NewCard::new("Chili")
+        })
+        .unwrap();
+    let salad = core
+        .mealz()
+        .add_card(NewCard {
+            ingredients: vec![
+                Ingredient::with_quantity("Tomatoes", "3"),
+                Ingredient::new("lettuce"),
+            ],
+            ..NewCard::new("Salad")
+        })
+        .unwrap();
+    core.shopz()
+        .add(NewItem::new("lettuce", Some("1".into())))
+        .unwrap();
+    let plan = core.mealz().save_ideas(&[chili, salad]).unwrap();
+
+    let report = core.plan_to_shopping(plan.id).unwrap();
+    let added: Vec<&str> = report.added.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(added, ["beans", "tomatoes"]);
+    assert_eq!(report.skipped, ["Tomatoes", "lettuce"]);
+    assert!(
+        report
+            .added
+            .iter()
+            .all(|i| i.source == Source::MealPlan(plan.id))
+    );
+    assert_eq!(core.shopz().list().unwrap().len(), 3);
+
+    // Importing again adds nothing.
+    assert!(core.plan_to_shopping(plan.id).unwrap().added.is_empty());
+}
+
+#[test]
+fn unknown_plan_is_an_error() {
+    let mut core = Core::open_in_memory().unwrap();
+    assert!(matches!(
+        core.plan_to_shopping(Id::new()),
+        Err(CoreError::Mealz(_))
+    ));
+}
+
+#[test]
+fn data_persists_across_reopen() {
+    use crate::mealz::NewCard;
+    let (_dir, path) = temp_db();
+    Core::open(&path)
+        .unwrap()
+        .mealz()
+        .add_card(NewCard::new("Chili"))
+        .unwrap();
+    let cards = Core::open(&path).unwrap().mealz().list_cards().unwrap();
+    assert_eq!(cards.len(), 1);
+}

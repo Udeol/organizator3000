@@ -49,6 +49,12 @@ pub enum CoreError {
         column: &'static str,
     },
 
+    #[error(transparent)]
+    Mealz(#[from] orgzr_mealz::MealzError),
+
+    #[error(transparent)]
+    Shopz(#[from] orgzr_shopz::ShopzError),
+
     #[error("stored device id is invalid: {0}")]
     InvalidDeviceId(String),
 }
