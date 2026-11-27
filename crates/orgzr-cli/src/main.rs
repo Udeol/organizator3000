@@ -56,8 +56,14 @@ fn parse_list(s: &str) -> HashSet<String> {
 
 fn main() {
     let cli = Cli::parse();
-    // In a real application, we would load the state of the core from a database here.
-    let mut core = Core::new();
+    // Meal cards are still in memory: nothing is persisted between runs yet.
+    let mut core = match Core::open_in_memory() {
+        Ok(core) => core,
+        Err(e) => {
+            eprintln!("❌ Error: {}", e);
+            std::process::exit(1);
+        }
+    };
 
     match cli.command {
         Commands::Mealz(args) => match args.command {

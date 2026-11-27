@@ -12,7 +12,8 @@ Status: agreed on 2026-11-27. Replaces the implicit design of the 2025 prototype
 ## Overview
 
 ```
-orgzr-core     SQLite storage, migrations, Plug trait, IDs, errors, cross-plug composition
+orgzr-kit      shared contract: Plug trait (manifest), IDs, versions, sync metadata, plug context
+orgzr-core     runner: opens SQLite, device identity, migrations, cross-plug composition
 orgzr-mealz    meal cards, meal plan generator
 orgzr-shopz    shopping list
 orgzr-taskz    tasks
@@ -29,16 +30,69 @@ The CLI is kept as a cheap dev harness; the real user-facing client is the Tauri
 
 ### Plugs are compile-time modules defined by a manifest
 Each plug is a crate implementing a `Plug` trait (the manifest):
-- identifier and version;
+- identifier and semantic version;
 - its SQL migrations (its own tables in the shared database);
-- its sync policy: which data is shared with the household, which stays local.
+- its sync policy: which tables are shared with the household, which stay local.
 
 Plugs do not depend on each other. Cross-plug features (e.g. "turn a meal plan into a
 shopping list") live in the core, which composes plugs.
 
+Dependency graph: plugs need the contract, and the core needs the plugs, so the
+contract lives in its own crate to avoid a cycle:
+
+```
+orgzr-kit  <-  orgzr-mealz / orgzr-shopz / orgzr-taskz  <-  orgzr-core  <-  clients
+```
+
+(`orgzr-core` also depends on `orgzr-kit` directly.)
+
+Roles: the core is the runner (database lifecycle, migrations, device identity,
+composition); the kit is the contract; plugs hold the business logic and own their
+tables. The core does not proxy queries: plugs run their own SQL through a context
+handed out by the core.
+
 ### Storage: one SQLite database owned by the core
 The core opens the database, runs each plug's migrations and hands plugs access.
 Library: `rusqlite` (bundled SQLite).
+
+### Schema evolves through forward-only migrations
+A migration is a numbered SQL script that moves a plug's tables from one version to the
+next. The core records applied migrations and, on every open, runs the new ones in
+order, each in its own transaction (a failing migration leaves the database untouched).
+Migrations never go backwards: a mistake is fixed by a new migration.
+
+Each migration declares the plug version that shipped it (`introduced_in`). The core
+checks, before running anything, and the test suite enforces for every registered plug:
+- statements are split by SQLite and checked one by one before they execute;
+- transaction control (`BEGIN`, `COMMIT`, `END`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`,
+  `VACUUM`, `ATTACH`, `DETACH`) is always rejected;
+- a migration introduced in a patch release is rejected;
+- a migration introduced in a minor release may only add (`CREATE TABLE`,
+  `CREATE [UNIQUE] INDEX`, `ALTER TABLE ... ADD`, `INSERT`);
+- only a major release may drop, rename, update or delete;
+- every table a migration creates must be declared, with the sync columns and `id` as
+  its only primary key; foreign keys are checked before commit.
+
+### Database newer than the app
+The core records, per plug, the version that last migrated the database.
+- Newer patch on disk: open normally.
+- Newer minor on disk: open in compatible mode. The app uses what it knows and ignores
+  the additions (safe since minor migrations are additive only); new columns take
+  their defaults when the older app inserts rows. The recorded version is not
+  downgraded. `Core::plugs_on_newer_schema()` lets clients suggest an update.
+- Newer major on disk: refuse to open, asking for an app update.
+
+### Concurrent access: GUI and CLI
+Planned for the app step (step 4), not implemented yet.
+- A GUI takes an application-level lock when it opens the database.
+- A second GUI finds the lock and stops with a message.
+- A CLI that finds the lock switches to debug mode: read-only and verbose. This keeps
+  a CLI built from newer code from migrating the database under a running GUI. Debug
+  mode stays available on its own (CLI alone) through a flag.
+- A CLI opened first never takes the lock and never blocks or stops a GUI: the GUI is
+  the product, the CLI a tool. The CLI checks for the lock before each write, so a GUI
+  started meanwhile turns it read-only from that point.
+- A short busy timeout (5 s) absorbs brief SQLite lock contention in all cases.
 
 ### Data model is sync-ready from day one
 Sync is not built yet, but the data model must not block it:
@@ -51,6 +105,20 @@ Devices discover each other (typically on the same local network, app open on bo
 mobile OSes do not allow background discovery) and exchange data for the plugs whose
 policy allows it. Candidate building blocks, to be re-evaluated when we get there:
 an operation log or a CRDT library (Automerge, Loro) for merging, iroh for networking.
+
+### Sync compatibility follows the plug's semantic version
+Compared per plug, between two devices:
+- same major and minor (1.1.3 vs 1.1.4): full sync;
+- same major, different minor (1.1.3 vs 1.2.0): sync on common columns only;
+- different major (1.1.3 vs 2.0.0): no sync for that plug.
+
+This constrains how versions are bumped:
+- patch: no schema change;
+- minor: additive only (new tables, new columns with a default or nullable);
+- major: anything else (renames, removals, type changes).
+
+Consequence for the sync engine: merges must be per column, not per row, so an older
+device never wipes a column it does not know about.
 
 ### Light data model, details optional
 Meals and shopping follow how people actually cook and shop:

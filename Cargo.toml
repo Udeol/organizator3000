@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/orgzr-kit",
     "crates/orgzr-core",
     "crates/orgzr-cli",
     "crates/orgzr-mealz",

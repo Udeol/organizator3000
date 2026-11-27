@@ -1,27 +1,125 @@
-// This is the main API library for the application.
+//! The orgzr runner: owns the SQLite database, the device identity and the plugs.
 
-// We make the mealz plug public so clients can access it.
+mod error;
+mod migrate;
+mod statement;
+
+use std::path::Path;
+use std::time::Duration;
+
+use orgzr_kit::rusqlite::Connection;
+use orgzr_kit::{Id, Manifest, PlugCtx};
+
+pub use error::{CoreError, Result, VersionLabel};
+pub use orgzr_kit as kit;
 pub use orgzr_mealz as mealz;
 
 use mealz::MealzPlug;
 
-/// The main struct for the core application logic.
-/// It holds all the different plugs and provides access to them.
-#[derive(Default)]
+/// Manifests of the plugs whose data lives in the database.
+/// Mealz is still in memory: it joins this list when it moves to SQLite.
+const PLUGS: &[&Manifest] = &[];
+
+/// Internal tables of the core, created before any plug migration.
+const CORE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS _orgzr_meta (
+    key   TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS _orgzr_plugs (
+    plug       TEXT PRIMARY KEY NOT NULL,
+    major      INTEGER NOT NULL,
+    minor      INTEGER NOT NULL,
+    patch      INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS _orgzr_migrations (
+    plug       TEXT NOT NULL,
+    version    INTEGER NOT NULL,
+    applied_at INTEGER NOT NULL,
+    PRIMARY KEY (plug, version)
+);
+";
+
+/// The main entry point for clients.
 pub struct Core {
-    // Each plug is a public field, making the API clear and modular.
-    // e.g., `core.mealz.add_card(...)`
+    conn: Connection,
+    device_id: Id,
+    newer_schema: Vec<&'static str>,
+    // Still in memory, moves to SQLite in the next step.
     pub mealz: MealzPlug,
-    // Future plugs will be added here, e.g.,
-    // pub budgetz: BudgetzPlug,
 }
 
 impl Core {
-    /// Creates a new instance of the Core engine.
-    pub fn new() -> Self {
-        Self {
+    /// Opens (or creates) the database at `path` and brings it up to date.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::init(Connection::open(path)?, PLUGS)
+    }
+
+    /// Opens a throwaway in-memory database, mainly for tests.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?, PLUGS)
+    }
+
+    fn init(mut conn: Connection, plugs: &[&Manifest]) -> Result<Self> {
+        // Wait for another process (e.g. CLI and app) instead of failing at once.
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch(CORE_SCHEMA)?;
+        let device_id = load_or_create_device_id(&conn)?;
+
+        migrate::validate_all(plugs)?;
+        // SQLite ignores this pragma inside a transaction, and table rebuilds in
+        // migrations need it off; integrity is checked before each migration commits.
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
+        let mut newer_schema = Vec::new();
+        let migrated: Result<()> = plugs.iter().try_for_each(|manifest| {
+            if migrate::apply(&mut conn, manifest)? == migrate::Outcome::NewerMinor {
+                newer_schema.push(manifest.id);
+            }
+            Ok(())
+        });
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        migrated?;
+
+        Ok(Self {
+            conn,
+            device_id,
+            newer_schema,
             mealz: MealzPlug::new(),
-            // ... initialize other plugs here
-        }
+        })
+    }
+
+    /// Identity of this device, generated on first open and stable afterwards.
+    pub fn device_id(&self) -> Id {
+        self.device_id
+    }
+
+    /// Plugs whose database was migrated by a newer minor version of the app. They work
+    /// normally but ignore the newer additions; clients may suggest updating.
+    pub fn plugs_on_newer_schema(&self) -> &[&'static str] {
+        &self.newer_schema
+    }
+
+    /// Context handed to plugs.
+    pub fn ctx(&mut self) -> PlugCtx<'_> {
+        PlugCtx::new(&mut self.conn, self.device_id)
     }
 }
+
+fn load_or_create_device_id(conn: &Connection) -> Result<Id> {
+    // INSERT OR IGNORE then read back: if two processes race on first open, both end up
+    // with the id that won.
+    conn.execute(
+        "INSERT OR IGNORE INTO _orgzr_meta (key, value) VALUES ('device_id', ?1)",
+        [Id::new().to_string()],
+    )?;
+    let value: String = conn.query_row(
+        "SELECT value FROM _orgzr_meta WHERE key = 'device_id'",
+        [],
+        |row| row.get(0),
+    )?;
+    value.parse().map_err(|_| CoreError::InvalidDeviceId(value))
+}
+
+#[cfg(test)]
+mod tests;
