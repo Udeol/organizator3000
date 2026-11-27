@@ -1,4 +1,4 @@
-![alt text](Logo.png)
+![organizator3000](logo.jpg)
 # orgzr-3000
 
 A headless, modular assistant written in Rust for organizing daily life.
@@ -18,4 +18,17 @@ A headless, modular assistant written in Rust for organizing daily life.
 -   **Headless Core:** All application logic is contained within the `orgzr-core` library, with no knowledge of how it is presented.
 -   **Modular Architecture:** Functionality is divided into independent modules (`plugs`) that are known at compile time, ensuring a robust and maintainable codebase.
 -   **Multiple Clients:** The core API is designed to be consumed by different clients. The primary client is `orgzr-cli` for direct, scriptable interaction.
--   **Local-First Data:** All data is intended to be stored locally, giving you full control and privacy. (Database integration is planned).
+-   **Local-First Data:** All data is intended to be stored locally, giving you full control and privacy. (SQLite storage is planned).
+
+## Architecture
+
+Design decisions and roadmap: [docs/architecture.md](docs/architecture.md).
+
+## Usage
+
+The CLI is a developer tool to exercise the core. Data is not persisted yet.
+
+```bash
+cargo run -p orgzr-cli -- mealz add "Ratatouille" -t veggie,summer -i courgette,tomato -b 3
+cargo run -p orgzr-cli -- mealz list
+```

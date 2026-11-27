@@ -12,6 +12,7 @@ Thumbs.db
 
 # Editor-specific files
 .vscode
+*.code-workspace
 .idea/
 *.swp
 *~
@@ -19,15 +20,9 @@ Thumbs.db
 # Rust Crate Registry
 .cargo/registry/
 
-# Build artifacts
-Cargo.lock
-
 # Environment variables
 .env
 .env.local
 
 # Rust toolchain version
 rust-toolchain
-
-# Etc
-*.png

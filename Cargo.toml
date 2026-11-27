@@ -4,7 +4,5 @@ members = [
     "crates/orgzr-core",
     "crates/orgzr-cli",
     "crates/orgzr-mealz",
-    "crates/orgzr-tui",
-    "crates/orgzr-utilz",
 ]
-# Ici, on pourra mettre des dépendances communes à tous les crates plus tard
+# Shared dependencies can go in [workspace.dependencies] later.

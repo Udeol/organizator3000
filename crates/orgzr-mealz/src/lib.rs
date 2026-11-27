@@ -1,6 +1,18 @@
 use rand::prelude::*;
 use std::collections::{HashMap, HashSet};
 
+// --- Errors ---
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum MealzError {
+    #[error("card {0} not found")]
+    CardNotFound(u64),
+    #[error("no cards match the specified filters")]
+    NoMatchingCards,
+}
+
+pub type Result<T> = std::result::Result<T, MealzError>;
+
 // --- Data Structures ---
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,7 +116,7 @@ impl MealzPlug {
         tags: HashSet<String>,
         ingredients: HashSet<String>,
         max_batch_size: Option<u8>,
-    ) -> Result<Card, String> {
+    ) -> Result<Card> {
         let new_card = Card {
             id: self.next_id,
             name,
@@ -126,12 +138,12 @@ impl MealzPlug {
         new_tags: Option<HashSet<String>>,
         new_ingredients: Option<HashSet<String>>,
         new_max_batch_size: Option<u8>,
-    ) -> Result<Card, String> {
+    ) -> Result<Card> {
         let card = self
             .cards
             .iter_mut()
             .find(|c| c.id == card_id)
-            .ok_or_else(|| format!("Card {} not found", card_id))?;
+            .ok_or(MealzError::CardNotFound(card_id))?;
         if let Some(name) = new_name {
             card.name = name;
         }
@@ -146,28 +158,28 @@ impl MealzPlug {
         }
         Ok(card.clone())
     }
-    pub fn get_card(&self, card_id: u64) -> Result<Card, String> {
+    pub fn get_card(&self, card_id: u64) -> Result<Card> {
         self.cards
             .iter()
             .find(|c| c.id == card_id)
             .cloned()
-            .ok_or_else(|| format!("Card {} not found", card_id))
+            .ok_or(MealzError::CardNotFound(card_id))
     }
-    pub fn remove_card(&mut self, card_id: u64) -> Result<Card, String> {
+    pub fn remove_card(&mut self, card_id: u64) -> Result<Card> {
         let index = self
             .cards
             .iter()
             .position(|c| c.id == card_id)
-            .ok_or_else(|| format!("Card {} not found", card_id))?;
+            .ok_or(MealzError::CardNotFound(card_id))?;
         Ok(self.cards.remove(index))
     }
 
     // --- Meal Plan Generation Logic ---
 
-    pub fn generate_plan(&self, constraints: &PlanConstraints) -> Result<GenerationResult, String> {
+    pub fn generate_plan(&self, constraints: &PlanConstraints) -> Result<GenerationResult> {
         let candidates = self.find_candidates(&constraints.filters);
         if candidates.is_empty() {
-            return Err("No cards match the specified filters.".to_string());
+            return Err(MealzError::NoMatchingCards);
         }
         self.build_idea_plan(candidates, constraints)
     }
@@ -212,7 +224,7 @@ impl MealzPlug {
         &self,
         candidates: Vec<Card>,
         constraints: &PlanConstraints,
-    ) -> Result<GenerationResult, String> {
+    ) -> Result<GenerationResult> {
         let full_schedule = self.build_raw_schedule(candidates, constraints)?;
         let mut warnings = full_schedule.1;
 
@@ -246,7 +258,7 @@ impl MealzPlug {
         &self,
         candidates: Vec<Card>,
         constraints: &PlanConstraints,
-    ) -> Result<(Vec<Card>, Vec<String>), String> {
+    ) -> Result<(Vec<Card>, Vec<String>)> {
         let mut schedule = Vec::with_capacity(constraints.number_of_meals as usize);
         let mut warnings = Vec::new();
         let mut rng = rand::rng();
@@ -272,7 +284,7 @@ impl MealzPlug {
                 let consecutive = constraints.no_consecutive
                     && schedule
                         .last()
-                        .map_or(false, |last: &Card| last.id == card.id);
+                        .is_some_and(|last: &Card| last.id == card.id);
                 let over_limit = constraints.max_repeats_per_plan > 0
                     && plan_counts.get(&card.id).unwrap_or(&0) >= &constraints.max_repeats_per_plan;
                 !consecutive && !over_limit
