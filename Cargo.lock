@@ -351,6 +351,7 @@ dependencies = [
  "orgzr-kit",
  "orgzr-mealz",
  "orgzr-shopz",
+ "orgzr-taskz",
  "tempfile",
  "thiserror",
 ]
@@ -375,6 +376,14 @@ dependencies = [
 
 [[package]]
 name = "orgzr-shopz"
+version = "0.1.0"
+dependencies = [
+ "orgzr-kit",
+ "thiserror",
+]
+
+[[package]]
+name = "orgzr-taskz"
 version = "0.1.0"
 dependencies = [
  "orgzr-kit",

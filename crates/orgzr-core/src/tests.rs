@@ -146,6 +146,9 @@ fn registered_plugs_pass_all_rules() {
     assert!(table_exists(&core, "_orgzr_meta"));
     assert!(table_exists(&core, "_orgzr_plugs"));
     assert!(table_exists(&core, "_orgzr_migrations"));
+    for table in ["meal_card", "shopping_item", "task"] {
+        assert!(table_exists(&core, table), "{table}");
+    }
 }
 
 // --- Device identity ---

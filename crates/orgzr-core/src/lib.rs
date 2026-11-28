@@ -14,12 +14,18 @@ pub use error::{CoreError, Result, VersionLabel};
 pub use orgzr_kit as kit;
 pub use orgzr_mealz as mealz;
 pub use orgzr_shopz as shopz;
+pub use orgzr_taskz as taskz;
 
 use mealz::{Mealz, MealzPlug};
 use shopz::{ImportReport, NewItem, Shopz, ShopzPlug, Source};
+use taskz::{Taskz, TaskzPlug};
 
 /// Every plug of the app. The test suite runs all migration rules on each of them.
-const PLUGS: &[&Manifest] = &[&MealzPlug::MANIFEST, &ShopzPlug::MANIFEST];
+const PLUGS: &[&Manifest] = &[
+    &MealzPlug::MANIFEST,
+    &ShopzPlug::MANIFEST,
+    &TaskzPlug::MANIFEST,
+];
 
 /// Internal tables of the core, created before any plug migration.
 const CORE_SCHEMA: &str = "
@@ -106,6 +112,11 @@ impl Core {
     /// The shopping list.
     pub fn shopz(&mut self) -> Shopz<'_> {
         Shopz::new(self.ctx())
+    }
+
+    /// Household tasks.
+    pub fn taskz(&mut self) -> Taskz<'_> {
+        Taskz::new(self.ctx())
     }
 
     /// Adds the ingredients of a saved meal plan to the shopping list, skipping those

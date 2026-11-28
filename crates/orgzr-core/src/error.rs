@@ -55,6 +55,9 @@ pub enum CoreError {
     #[error(transparent)]
     Shopz(#[from] orgzr_shopz::ShopzError),
 
+    #[error(transparent)]
+    Taskz(#[from] orgzr_taskz::TaskzError),
+
     #[error("stored device id is invalid: {0}")]
     InvalidDeviceId(String),
 }

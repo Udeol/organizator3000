@@ -6,5 +6,6 @@ members = [
     "crates/orgzr-cli",
     "crates/orgzr-mealz",
     "crates/orgzr-shopz",
+    "crates/orgzr-taskz",
 ]
 # Shared dependencies can go in [workspace.dependencies] later.

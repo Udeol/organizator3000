@@ -38,6 +38,8 @@ cargo run -p orgzr-cli -- mealz plan
 cargo run -p orgzr-cli -- shop from-plan          # ingredients of the latest plan
 cargo run -p orgzr-cli -- shop add milk -q "2 L"
 cargo run -p orgzr-cli -- shop list
+cargo run -p orgzr-cli -- task add "Call the plumber" --due 2026-12-01
+cargo run -p orgzr-cli -- task list
 ```
 
 IDs are shown by their last 8 characters; commands accept any unique ending (4+ chars).

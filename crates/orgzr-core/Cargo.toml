@@ -7,6 +7,7 @@ edition = "2024"
 orgzr-kit = { version = "0.1.0", path = "../orgzr-kit" }
 orgzr-mealz = { version = "0.1.0", path = "../orgzr-mealz" }
 orgzr-shopz = { version = "0.1.0", path = "../orgzr-shopz" }
+orgzr-taskz = { version = "0.1.0", path = "../orgzr-taskz" }
 thiserror = "2.0.21"
 
 [dev-dependencies]

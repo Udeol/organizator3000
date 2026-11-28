@@ -10,6 +10,7 @@ use orgzr_core::mealz::{
     PlanConstraints, PlanKind,
 };
 use orgzr_core::shopz::{Item, NewItem};
+use orgzr_core::taskz::{NewTask, Task, TaskPatch};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
@@ -37,6 +38,49 @@ enum Command {
     /// The shopping list.
     #[command(subcommand)]
     Shop(ShopCommand),
+    /// Household tasks.
+    #[command(subcommand)]
+    Task(TaskCommand),
+}
+
+#[derive(Subcommand, Debug)]
+enum TaskCommand {
+    /// Add a task.
+    Add {
+        title: String,
+        /// Due date, YYYY-MM-DD.
+        #[arg(short, long)]
+        due: Option<String>,
+        #[arg(short, long)]
+        notes: Option<String>,
+    },
+    /// Show tasks (open first, by due date; done last).
+    List,
+    /// Change a task.
+    Edit {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// Due date, YYYY-MM-DD.
+        #[arg(short, long, conflicts_with = "no_due")]
+        due: Option<String>,
+        /// Remove the due date.
+        #[arg(long)]
+        no_due: bool,
+        #[arg(short, long, conflicts_with = "no_notes")]
+        notes: Option<String>,
+        /// Remove the notes.
+        #[arg(long)]
+        no_notes: bool,
+    },
+    /// Mark a task as done.
+    Done { id: String },
+    /// Mark a task as open again.
+    Undo { id: String },
+    /// Delete a task.
+    Rm { id: String },
+    /// Delete all done tasks.
+    Clear,
 }
 
 #[derive(Subcommand, Debug)]
@@ -183,6 +227,7 @@ fn run(cli: Cli) -> AnyResult<()> {
     match cli.command {
         Command::Mealz(command) => mealz(&mut core, command),
         Command::Shop(command) => shop(&mut core, command),
+        Command::Task(command) => task(&mut core, command),
     }
 }
 
@@ -346,6 +391,81 @@ fn shop(core: &mut Core, command: ShopCommand) -> AnyResult<()> {
         }
     }
     Ok(())
+}
+
+fn task(core: &mut Core, command: TaskCommand) -> AnyResult<()> {
+    let mut taskz = core.taskz();
+    match command {
+        TaskCommand::Add { title, due, notes } => {
+            let task = taskz.add(NewTask { title, notes, due })?;
+            println!("Added {}", task_line(&task));
+        }
+        TaskCommand::List => {
+            let tasks = taskz.list()?;
+            if tasks.is_empty() {
+                println!("No tasks.");
+            }
+            for task in tasks {
+                println!("{}", task_line(&task));
+                if let Some(notes) = &task.notes {
+                    println!("      {notes}");
+                }
+            }
+        }
+        TaskCommand::Edit {
+            id,
+            title,
+            due,
+            no_due,
+            notes,
+            no_notes,
+        } => {
+            let id = taskz.resolve(&id)?;
+            let task = taskz.update(
+                id,
+                TaskPatch {
+                    title,
+                    notes: if no_notes {
+                        Some(None)
+                    } else {
+                        notes.map(Some)
+                    },
+                    due: if no_due { Some(None) } else { due.map(Some) },
+                },
+            )?;
+            println!("{}", task_line(&task));
+        }
+        TaskCommand::Done { id } => {
+            let task = taskz.set_done(taskz.resolve(&id)?, true)?;
+            println!("{}", task_line(&task));
+        }
+        TaskCommand::Undo { id } => {
+            let task = taskz.set_done(taskz.resolve(&id)?, false)?;
+            println!("{}", task_line(&task));
+        }
+        TaskCommand::Rm { id } => {
+            let task = taskz.remove(taskz.resolve(&id)?)?;
+            println!("Deleted {}", task_line(&task));
+        }
+        TaskCommand::Clear => {
+            let removed = taskz.clear_done()?;
+            println!("Removed {removed} done task(s).");
+        }
+    }
+    Ok(())
+}
+
+fn task_line(task: &Task) -> String {
+    let mut line = format!(
+        "[{}] {} {}",
+        task.id.short(),
+        if task.done { "[x]" } else { "[ ]" },
+        task.title
+    );
+    if let Some(due) = &task.due {
+        line.push_str(&format!("  (due {due})"));
+    }
+    line
 }
 
 fn item_line(item: &Item) -> String {

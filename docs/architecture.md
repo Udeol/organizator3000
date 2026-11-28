@@ -156,9 +156,9 @@ deterministic results.
 
 ## Roadmap
 
-1. Cleanup: green build, remove empty crates, typed errors, `.gitignore`.
-2. Core foundation: SQLite, `Plug` trait with migrations, UUIDs, sync-ready metadata.
-3. Plugs: migrate mealz to SQLite and the new model; minimal shopz and taskz;
+1. (done) Cleanup: green build, remove empty crates, typed errors, `.gitignore`.
+2. (done) Core foundation: SQLite, `Plug` trait with migrations, UUIDs, sync-ready metadata.
+3. (done) Plugs: migrate mealz to SQLite and the new model; minimal shopz and taskz;
    meal plan to shopping list. Exercised through the CLI.
-4. Tauri 2 spike on one screen (shopping list) to validate the mobile UX.
+4. Tauri 2 spike on one screen (shopping list) to validate the mobile UX; GUI/CLI lock.
 5. Peer-to-peer sync spike.
