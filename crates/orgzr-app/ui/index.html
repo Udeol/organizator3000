@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>orgzr</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Shopping</h1>
+    <div class="actions">
+      <button id="from-plan" type="button" title="Add the ingredients of the latest meal plan">From plan</button>
+      <button id="clear" type="button" title="Remove checked items">Clear</button>
+    </div>
+  </header>
+
+  <p id="message" role="status" hidden></p>
+
+  <main>
+    <ul id="list"></ul>
+    <p id="empty" hidden>Nothing to buy.</p>
+  </main>
+
+  <form id="add">
+    <input id="item" type="text" autocomplete="off" enterkeyhint="done"
+           placeholder="Add an item (milk:2)" aria-label="New item">
+    <button type="submit" aria-label="Add">+</button>
+  </form>
+</body>
+</html>

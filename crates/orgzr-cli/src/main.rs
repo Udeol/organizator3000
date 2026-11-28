@@ -19,6 +19,7 @@ use rand::rngs::StdRng;
 #[command(version, about, long_about = None)]
 struct Cli {
     /// Database file. Defaults to $ORGZR_DB, then the platform data directory.
+    /// If the orgzr app is running, the CLI switches to read-only debug mode.
     #[arg(long, global = true)]
     db: Option<PathBuf>,
 
@@ -213,9 +214,20 @@ fn main() -> ExitCode {
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn run(cli: Cli) -> AnyResult<()> {
-    let path = db_path(cli.db)?;
-    let mut core = Core::open(&path)?;
-    if cli.verbose {
+    let path = match cli.db.clone() {
+        Some(path) => path,
+        None => orgzr_core::default_db_path()?,
+    };
+    let mut core = Core::open_tool(&path)?;
+    // Debug mode: the app holds the database, so the CLI only inspects it, verbosely.
+    let verbose = cli.verbose || core.read_only();
+    if core.read_only() {
+        eprintln!("[debug] the orgzr app is running: read-only debug mode");
+        if cli.command.writes() {
+            return Err("this command writes; close the app first".into());
+        }
+    }
+    if verbose {
         eprintln!("[debug] database: {}", path.display());
         eprintln!("[debug] device: {}", core.device_id());
     }
@@ -231,16 +243,19 @@ fn run(cli: Cli) -> AnyResult<()> {
     }
 }
 
-/// `--db`, then `$ORGZR_DB`, then the platform data directory
-/// (`~/Library/Application Support/orgzr/orgzr.db` on macOS).
-fn db_path(flag: Option<PathBuf>) -> AnyResult<PathBuf> {
-    if let Some(path) = flag.or_else(|| std::env::var_os("ORGZR_DB").map(PathBuf::from)) {
-        return Ok(path);
+impl Command {
+    /// Whether the command changes the database (refused in debug mode).
+    fn writes(&self) -> bool {
+        match self {
+            Command::Mealz(c) => match c {
+                MealzCommand::List | MealzCommand::Show { .. } | MealzCommand::Plan { .. } => false,
+                MealzCommand::Ideas(args) => args.save,
+                _ => true,
+            },
+            Command::Shop(c) => !matches!(c, ShopCommand::List),
+            Command::Task(c) => !matches!(c, TaskCommand::List),
+        }
     }
-    let dirs = directories::ProjectDirs::from("", "", "orgzr")
-        .ok_or("cannot find a data directory; pass --db")?;
-    std::fs::create_dir_all(dirs.data_dir())?;
-    Ok(dirs.data_dir().join("orgzr.db"))
 }
 
 fn mealz(core: &mut Core, command: MealzCommand) -> AnyResult<()> {
@@ -575,6 +590,35 @@ fn parse_ingredients(s: &str) -> Vec<Ingredient> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_reading_commands_run_in_debug_mode() {
+        let writes = |args: &str| {
+            Cli::try_parse_from(format!("orgzr {args}").split(' '))
+                .unwrap()
+                .command
+                .writes()
+        };
+        for read in [
+            "shop list",
+            "task list",
+            "mealz list",
+            "mealz show ab12",
+            "mealz plan",
+            "mealz ideas",
+        ] {
+            assert!(!writes(read), "{read}");
+        }
+        for write in [
+            "shop add milk",
+            "shop clear",
+            "task done ab12",
+            "mealz rm ab12",
+            "mealz ideas --save",
+        ] {
+            assert!(writes(write), "{write}");
+        }
+    }
 
     #[test]
     fn parses_lists() {

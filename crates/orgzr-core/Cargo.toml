@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+directories = "6.0.0"
 orgzr-kit = { version = "0.1.0", path = "../orgzr-kit" }
 orgzr-mealz = { version = "0.1.0", path = "../orgzr-mealz" }
 orgzr-shopz = { version = "0.1.0", path = "../orgzr-shopz" }

@@ -44,3 +44,19 @@ cargo run -p orgzr-cli -- task list
 
 IDs are shown by their last 8 characters; commands accept any unique ending (4+ chars).
 Add `-v` for diagnostics.
+While the app is open, the CLI runs in read-only debug mode.
+
+### App (spike: shopping list only)
+
+Tauri 2, in `crates/orgzr-app`. Needs `cargo install tauri-cli --locked`; Android also
+needs `JAVA_HOME`, `ANDROID_HOME` and `NDK_HOME` (see the local `.envrc`).
+
+```bash
+cd crates/orgzr-app
+cargo tauri build --debug --no-bundle  # desktop binary, same database as the CLI
+cargo tauri android init               # once: generates gen/android
+cargo tauri android build --debug --target aarch64 --apk
+adb install -r gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+```
+
+Type `milk:2` to add an item with a quantity; tap an item to check it.

@@ -1,0 +1,23 @@
+[package]
+name = "orgzr-app"
+version = "0.1.0"
+edition = "2024"
+description = "orgzr GUI (Tauri 2): desktop and mobile"
+
+[lib]
+# Mobile builds load the app as a library; the `_lib` suffix avoids a name clash with
+# the binary on Windows (Tauri convention).
+name = "orgzr_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "orgzr-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+orgzr-core = { version = "0.1.0", path = "../orgzr-core" }
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }

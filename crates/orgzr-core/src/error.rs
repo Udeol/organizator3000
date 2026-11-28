@@ -58,6 +58,30 @@ pub enum CoreError {
     #[error(transparent)]
     Taskz(#[from] orgzr_taskz::TaskzError),
 
+    #[error("orgzr is already open (lock held on {}): close it first", lock.display())]
+    AlreadyOpen { lock: std::path::PathBuf },
+
+    #[error("cannot use lock file {}: {source}", lock.display())]
+    Lock {
+        lock: std::path::PathBuf,
+        source: std::io::Error,
+    },
+
+    #[error(
+        "plug '{plug}' needs a migration but the database is read-only (the app is open): \
+         close the app and retry"
+    )]
+    ReadOnlyNeedsMigration { plug: &'static str },
+
+    #[error("cannot find a data directory for the database")]
+    NoDataDir,
+
+    #[error("cannot create data directory {}: {source}", dir.display())]
+    DataDir {
+        dir: std::path::PathBuf,
+        source: std::io::Error,
+    },
+
     #[error("stored device id is invalid: {0}")]
     InvalidDeviceId(String),
 }

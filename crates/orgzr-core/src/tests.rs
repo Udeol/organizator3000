@@ -743,3 +743,99 @@ fn data_persists_across_reopen() {
     let cards = Core::open(&path).unwrap().mealz().list_cards().unwrap();
     assert_eq!(cards.len(), 1);
 }
+
+// --- App lock and read-only tool access ---
+
+#[test]
+fn second_app_instance_is_refused_until_the_first_closes() {
+    let (_dir, path) = temp_db();
+    let app = Core::open_app(&path).unwrap();
+    assert!(matches!(
+        Core::open_app(&path).err().unwrap(),
+        CoreError::AlreadyOpen { .. }
+    ));
+    drop(app);
+    assert!(Core::open_app(&path).is_ok());
+}
+
+#[test]
+fn tool_is_read_only_while_the_app_runs() {
+    let (_dir, path) = temp_db();
+    let mut app = Core::open_app(&path).unwrap();
+    app.shopz().add(shopz::NewItem::new("milk", None)).unwrap();
+
+    let mut tool = Core::open_tool(&path).unwrap();
+    assert!(tool.read_only());
+    assert_eq!(tool.device_id(), app.device_id());
+    let items = tool.shopz().list().unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(tool.shopz().add(shopz::NewItem::new("eggs", None)).is_err());
+
+    // The app keeps writing while the tool is open.
+    app.shopz().add(shopz::NewItem::new("bread", None)).unwrap();
+    assert_eq!(tool.shopz().list().unwrap().len(), 2);
+}
+
+#[test]
+fn tool_opened_first_is_writable_and_does_not_block_the_app() {
+    let (_dir, path) = temp_db();
+    let mut tool = Core::open_tool(&path).unwrap();
+    assert!(!tool.read_only());
+    tool.shopz().add(shopz::NewItem::new("milk", None)).unwrap();
+
+    let mut app = Core::open_app(&path).unwrap();
+    assert_eq!(app.shopz().list().unwrap().len(), 1);
+}
+
+#[test]
+fn tool_is_writable_again_after_the_app_closes() {
+    let (_dir, path) = temp_db();
+    drop(Core::open_app(&path).unwrap());
+    // The stale lock file is left behind; only a held lock counts.
+    assert!(lock_path(&path).exists());
+    assert!(!Core::open_tool(&path).unwrap().read_only());
+}
+
+#[test]
+fn read_only_open_refuses_pending_migrations() {
+    let (_dir, path) = temp_db();
+    drop(open_with(&path, &[&NOTES_V1]).unwrap());
+    assert!(matches!(
+        Core::open_read_only(&path, &[&NOTES_V1_1]).err().unwrap(),
+        CoreError::ReadOnlyNeedsMigration { plug: "notes" }
+    ));
+    // Missing core tables (never opened writable) are refused too.
+    let (_dir2, empty) = temp_db();
+    Connection::open(&empty).unwrap();
+    assert!(matches!(
+        Core::open_read_only(&empty, &[&NOTES_V1]).err().unwrap(),
+        CoreError::ReadOnlyNeedsMigration { plug: "core" }
+    ));
+}
+
+#[test]
+fn read_only_open_reports_newer_minor_and_rejects_newer_major() {
+    let (_dir, path) = temp_db();
+    drop(open_with(&path, &[&NOTES_V1_1]).unwrap());
+    let core = Core::open_read_only(&path, &[&NOTES_V1]).unwrap();
+    assert_eq!(core.plugs_on_newer_schema(), ["notes"]);
+
+    let v2 = Manifest {
+        version: Version::new(2, 0, 0),
+        ..NOTES_V1_1
+    };
+    let (_dir2, newer) = temp_db();
+    drop(open_with(&newer, &[&v2]).unwrap());
+    assert!(matches!(
+        Core::open_read_only(&newer, &[&NOTES_V1_1]).err().unwrap(),
+        CoreError::DatabaseTooNew { .. }
+    ));
+}
+
+#[test]
+fn lock_path_appends_suffix() {
+    assert_eq!(
+        lock_path(std::path::Path::new("/x/orgzr.db")),
+        std::path::PathBuf::from("/x/orgzr.db.lock")
+    );
+}

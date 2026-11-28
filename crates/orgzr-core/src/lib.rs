@@ -4,10 +4,11 @@ mod error;
 mod migrate;
 mod statement;
 
-use std::path::Path;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use orgzr_kit::rusqlite::Connection;
+use orgzr_kit::rusqlite::{Connection, OpenFlags, OptionalExtension};
 use orgzr_kit::{Id, Manifest, Plug, PlugCtx};
 
 pub use error::{CoreError, Result, VersionLabel};
@@ -48,17 +49,131 @@ CREATE TABLE IF NOT EXISTS _orgzr_migrations (
 );
 ";
 
+/// Default database location: `$ORGZR_DB`, then the platform data directory
+/// (`~/Library/Application Support/orgzr/orgzr.db` on macOS). Creates the directory.
+/// Shared by the CLI and the desktop app so both see the same data. Mobile apps use
+/// their own sandboxed data directory instead.
+pub fn default_db_path() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("ORGZR_DB") {
+        return Ok(PathBuf::from(path));
+    }
+    let dirs = directories::ProjectDirs::from("", "", "orgzr").ok_or(CoreError::NoDataDir)?;
+    std::fs::create_dir_all(dirs.data_dir()).map_err(|source| CoreError::DataDir {
+        dir: dirs.data_dir().to_path_buf(),
+        source,
+    })?;
+    Ok(dirs.data_dir().join("orgzr.db"))
+}
+
+/// Lock file of the app for the database at `db`: `<db>.lock`.
+pub fn lock_path(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
 /// The main entry point for clients.
 pub struct Core {
     conn: Connection,
     device_id: Id,
     newer_schema: Vec<&'static str>,
+    read_only: bool,
+    /// Held for the lifetime of an app instance; the OS releases it if the process dies.
+    _app_lock: Option<File>,
 }
 
 impl Core {
-    /// Opens (or creates) the database at `path` and brings it up to date.
+    /// Opens (or creates) the database at `path` and brings it up to date, without any
+    /// app lock. Clients use [`Core::open_app`] or [`Core::open_tool`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::init(Connection::open(path)?, PLUGS)
+    }
+
+    /// Opens the database for a GUI. Takes the app lock for as long as the `Core` lives,
+    /// so a second app instance fails with [`CoreError::AlreadyOpen`].
+    pub fn open_app(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let lock = lock_path(path);
+        let file = open_lock_file(&lock)?;
+        // A tool checking the lock holds a shared lock for an instant: retry briefly so
+        // that never looks like another app instance.
+        let mut attempts = 0;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(TryLockError::WouldBlock) if attempts < 10 => {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => return Err(CoreError::AlreadyOpen { lock }),
+                Err(TryLockError::Error(source)) => return Err(CoreError::Lock { lock, source }),
+            }
+        }
+        let mut core = Self::open(path)?;
+        core._app_lock = Some(file);
+        Ok(core)
+    }
+
+    /// Opens the database for a one-shot tool such as the CLI. Never takes the app lock,
+    /// so it never blocks the app. If the app is running, opens the database read-only
+    /// (see [`Core::read_only`]) and fails if a migration would be needed.
+    ///
+    /// The lock is only checked here: an app started while the tool runs is not detected.
+    /// Fine for one-shot commands, which keep SQLite's own locking as the last guard.
+    pub fn open_tool(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if app_running(path)? {
+            Self::open_read_only(path, PLUGS)
+        } else {
+            Self::open(path)
+        }
+    }
+
+    fn open_read_only(path: &Path, plugs: &[&Manifest]) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        migrate::validate_all(plugs)?;
+        let not_ready = || CoreError::ReadOnlyNeedsMigration { plug: "core" };
+        let device_id: Option<String> = conn
+            .query_row(
+                "SELECT value FROM _orgzr_meta WHERE key = 'device_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                if is_missing_table(&e) {
+                    not_ready()
+                } else {
+                    e.into()
+                }
+            })?;
+        let value = device_id.ok_or_else(not_ready)?;
+        let device_id = value
+            .parse()
+            .map_err(|_| CoreError::InvalidDeviceId(value))?;
+
+        let mut newer_schema = Vec::new();
+        for manifest in plugs {
+            if migrate::check_read_only(&conn, manifest)? == migrate::Outcome::NewerMinor {
+                newer_schema.push(manifest.id);
+            }
+        }
+        Ok(Self {
+            conn,
+            device_id,
+            newer_schema,
+            read_only: true,
+            _app_lock: None,
+        })
+    }
+
+    /// True when the app was running at open time: writes fail, reads work.
+    pub fn read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Opens a throwaway in-memory database, mainly for tests.
@@ -90,6 +205,8 @@ impl Core {
             conn,
             device_id,
             newer_schema,
+            read_only: false,
+            _app_lock: None,
         })
     }
 
@@ -135,6 +252,42 @@ impl Core {
     /// Context handed to plugs.
     pub fn ctx(&mut self) -> PlugCtx<'_> {
         PlugCtx::new(&mut self.conn, self.device_id)
+    }
+}
+
+/// A database never opened writable lacks the core tables.
+fn is_missing_table(error: &orgzr_kit::rusqlite::Error) -> bool {
+    matches!(error, orgzr_kit::rusqlite::Error::SqliteFailure(_, Some(msg))
+        if msg.starts_with("no such table"))
+}
+
+fn open_lock_file(lock: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock)
+        .map_err(|source| CoreError::Lock {
+            lock: lock.to_path_buf(),
+            source,
+        })
+}
+
+/// Whether an app instance holds the lock of the database at `db`.
+fn app_running(db: &Path) -> Result<bool> {
+    let lock = lock_path(db);
+    let file = match File::open(&lock) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(CoreError::Lock { lock, source }),
+    };
+    // A shared lock conflicts only with the app's exclusive one. Released on drop, so a
+    // tool never holds anything the app could wait on.
+    match file.try_lock_shared() {
+        Ok(()) => Ok(false),
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(source)) => Err(CoreError::Lock { lock, source }),
     }
 }
 

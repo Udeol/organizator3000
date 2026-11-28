@@ -26,3 +26,6 @@ Thumbs.db
 
 # Rust toolchain version
 rust-toolchain
+
+# Tauri generated projects (recreate with `cargo tauri android init`)
+crates/orgzr-app/gen/

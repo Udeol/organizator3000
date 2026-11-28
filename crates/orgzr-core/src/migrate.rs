@@ -54,7 +54,6 @@ pub(crate) enum Outcome {
 /// declared and every declared table must have the sync columns. Any violation rolls the
 /// migration back. Once all migrations ran, every declared table must exist.
 pub(crate) fn apply(conn: &mut Connection, manifest: &Manifest) -> Result<Outcome> {
-    let known = manifest.migrations.len() as u32;
     let app = manifest.version;
 
     loop {
@@ -63,31 +62,11 @@ pub(crate) fn apply(conn: &mut Connection, manifest: &Manifest) -> Result<Outcom
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let applied = applied_migration(&tx, manifest)?;
         let stored = stored_version(&tx, manifest)?;
-        let too_new = || CoreError::DatabaseTooNew {
-            plug: manifest.id,
-            db_version: VersionLabel(stored),
-            app_version: app,
-        };
-
-        if let Some(db) = stored {
-            if db.major > app.major {
-                return Err(too_new());
-            }
-            if db.major == app.major && db > app {
-                // Newer minor or patch on disk. A newer patch has no extra migrations;
-                // a newer minor may, and they are additive.
-                if applied > known && db.minor == app.minor {
-                    return Err(too_new());
-                }
-                return Ok(if db.minor > app.minor {
-                    Outcome::NewerMinor
-                } else {
-                    Outcome::UpToDate
-                });
-            }
-        }
-        if applied > known {
-            return Err(too_new());
+        match state(manifest, stored, applied)? {
+            // Nothing written: dropping `tx` rolls back. Still check the tables below.
+            State::Current => break,
+            State::NewerMinor => return Ok(Outcome::NewerMinor),
+            State::Pending => {}
         }
 
         let Some(migration) = manifest.migrations.get(applied as usize) else {
@@ -131,6 +110,62 @@ pub(crate) fn apply(conn: &mut Connection, manifest: &Manifest) -> Result<Outcom
         }
     }
     Ok(Outcome::UpToDate)
+}
+
+/// Where a plug's schema stands compared with this app's version of the plug.
+enum State {
+    /// Same version, nothing to do.
+    Current,
+    /// Migrated by a newer minor (or patch) release; see [`Outcome::NewerMinor`].
+    NewerMinor,
+    /// Migrations to run or a version to record.
+    Pending,
+}
+
+fn state(manifest: &Manifest, stored: Option<Version>, applied: u32) -> Result<State> {
+    let known = manifest.migrations.len() as u32;
+    let app = manifest.version;
+    let too_new = || CoreError::DatabaseTooNew {
+        plug: manifest.id,
+        db_version: VersionLabel(stored),
+        app_version: app,
+    };
+
+    if let Some(db) = stored {
+        if db.major > app.major {
+            return Err(too_new());
+        }
+        if db.major == app.major && db >= app {
+            // Newer minor or patch on disk. A newer patch has no extra migrations;
+            // a newer minor may, and they are additive.
+            if applied > known && db.minor == app.minor {
+                return Err(too_new());
+            }
+            if db.minor > app.minor {
+                return Ok(State::NewerMinor);
+            }
+            if applied == known || db > app {
+                return Ok(State::Current);
+            }
+        }
+    }
+    if applied > known {
+        return Err(too_new());
+    }
+    Ok(State::Pending)
+}
+
+/// Read-only counterpart of [`apply`]: checks that `manifest` can be used without
+/// writing, and fails with [`CoreError::ReadOnlyNeedsMigration`] if it would need a
+/// migration first.
+pub(crate) fn check_read_only(conn: &Connection, manifest: &Manifest) -> Result<Outcome> {
+    let applied = applied_migration(conn, manifest)?;
+    let stored = stored_version(conn, manifest)?;
+    match state(manifest, stored, applied)? {
+        State::Current => Ok(Outcome::UpToDate),
+        State::NewerMinor => Ok(Outcome::NewerMinor),
+        State::Pending => Err(CoreError::ReadOnlyNeedsMigration { plug: manifest.id }),
+    }
 }
 
 /// Runs a migration statement by statement, checking each one before it executes.
@@ -216,7 +251,7 @@ fn validate(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
-fn applied_migration(tx: &Transaction, manifest: &Manifest) -> Result<u32> {
+fn applied_migration(tx: &Connection, manifest: &Manifest) -> Result<u32> {
     Ok(tx
         .query_row(
             "SELECT MAX(version) FROM _orgzr_migrations WHERE plug = ?1",
@@ -226,7 +261,7 @@ fn applied_migration(tx: &Transaction, manifest: &Manifest) -> Result<u32> {
         .unwrap_or(0))
 }
 
-fn stored_version(tx: &Transaction, manifest: &Manifest) -> Result<Option<Version>> {
+fn stored_version(tx: &Connection, manifest: &Manifest) -> Result<Option<Version>> {
     Ok(tx
         .query_row(
             "SELECT major, minor, patch FROM _orgzr_plugs WHERE plug = ?1",
