@@ -6,7 +6,9 @@ use std::fmt;
 /// - patch: no schema change;
 /// - minor: additive schema changes only (new tables, new nullable or defaulted columns);
 /// - major: anything else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct Version {
     pub major: u32,
     pub minor: u32,

@@ -46,6 +46,17 @@ IDs are shown by their last 8 characters; commands accept any unique ending (4+ 
 Add `-v` for diagnostics.
 While the app is open, the CLI runs in read-only debug mode.
 
+Sync two databases through files (the network comes next):
+
+```bash
+orgzr --db a.db sync export -o a.json                       # device A
+orgzr --db b.db sync import a.json --reply b.json -s merge  # device B
+orgzr --db a.db sync import b.json                          # device A
+```
+
+Strategies: `merge` (default), `prefer-me`, `prefer-them`, `mirror-me`, `mirror-them`;
+per plug with `-s shopz=mirror-them`.
+
 ### App (spike: shopping list only)
 
 Tauri 2, in `crates/orgzr-app`. Needs `cargo install tauri-cli --locked`; Android also

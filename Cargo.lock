@@ -2338,6 +2338,8 @@ dependencies = [
  "orgzr-mealz",
  "orgzr-shopz",
  "orgzr-taskz",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -2347,6 +2349,7 @@ name = "orgzr-kit"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "serde",
  "thiserror 2.0.21",
  "uuid",
 ]

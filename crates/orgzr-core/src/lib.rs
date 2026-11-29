@@ -3,6 +3,7 @@
 mod error;
 mod migrate;
 mod statement;
+pub mod sync;
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ pub use orgzr_kit as kit;
 pub use orgzr_mealz as mealz;
 pub use orgzr_shopz as shopz;
 pub use orgzr_taskz as taskz;
+pub use sync::{MergeOptions, MergeReport, Snapshot, Strategy};
 
 use mealz::{Mealz, MealzPlug};
 use shopz::{ImportReport, NewItem, Shopz, ShopzPlug, Source};
@@ -77,6 +79,8 @@ pub struct Core {
     conn: Connection,
     device_id: Id,
     newer_schema: Vec<&'static str>,
+    /// Plugs this core was opened with.
+    plugs: Vec<Manifest>,
     read_only: bool,
     /// Held for the lifetime of an app instance; the OS releases it if the process dies.
     _app_lock: Option<File>,
@@ -166,6 +170,7 @@ impl Core {
             conn,
             device_id,
             newer_schema,
+            plugs: plugs.iter().map(|m| **m).collect(),
             read_only: true,
             _app_lock: None,
         })
@@ -185,7 +190,9 @@ impl Core {
         // Wait for another process (e.g. CLI and app) instead of failing at once.
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(CORE_SCHEMA)?;
+        conn.execute_batch(sync::SCHEMA)?;
         let device_id = load_or_create_device_id(&conn)?;
+        sync::drop_triggers(&conn)?;
 
         migrate::validate_all(plugs)?;
         // SQLite ignores this pragma inside a transaction, and table rebuilds in
@@ -200,11 +207,13 @@ impl Core {
         });
         conn.pragma_update(None, "foreign_keys", "ON")?;
         migrated?;
+        sync::install(&mut conn, plugs)?;
 
         Ok(Self {
             conn,
             device_id,
             newer_schema,
+            plugs: plugs.iter().map(|m| **m).collect(),
             read_only: false,
             _app_lock: None,
         })
@@ -219,6 +228,22 @@ impl Core {
     /// normally but ignore the newer additions; clients may suggest updating.
     pub fn plugs_on_newer_schema(&self) -> &[&'static str] {
         &self.newer_schema
+    }
+
+    /// Snapshot of the shared tables of `plugs` (all plugs if empty), to send to a peer.
+    pub fn export(&self, plugs: &[&str]) -> Result<Snapshot> {
+        let manifests: Vec<&Manifest> = self.plugs.iter().collect();
+        sync::export(&self.conn, self.device_id, &manifests, plugs)
+    }
+
+    /// Merges a peer's snapshot. Both devices must merge each other's snapshot with the
+    /// same options to converge.
+    pub fn merge(&mut self, remote: &Snapshot, options: &MergeOptions) -> Result<MergeReport> {
+        if self.read_only {
+            return Err(CoreError::ReadOnly);
+        }
+        let manifests: Vec<&Manifest> = self.plugs.iter().collect();
+        sync::merge(&mut self.conn, self.device_id, &manifests, remote, options)
     }
 
     /// Meal cards, ideas and plans.

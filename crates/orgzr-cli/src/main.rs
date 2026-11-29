@@ -4,13 +4,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use orgzr_core::Core;
+use std::collections::BTreeMap;
+
+use orgzr_core::kit::Id;
 use orgzr_core::mealz::{
     BatchMode, Card, CardFilters, CardPatch, FilterMode, Ingredient, NewCard, Plan,
     PlanConstraints, PlanKind,
 };
 use orgzr_core::shopz::{Item, NewItem};
 use orgzr_core::taskz::{NewTask, Task, TaskPatch};
+use orgzr_core::{Core, MergeOptions, MergeReport, Snapshot, Strategy};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
@@ -42,6 +45,36 @@ enum Command {
     /// Household tasks.
     #[command(subcommand)]
     Task(TaskCommand),
+    /// Sync with another device through snapshot files (spike; network comes next).
+    #[command(subcommand)]
+    Sync(SyncCommand),
+}
+
+/// File-based sync. On device A: `sync export -o a.json`. On device B:
+/// `sync import a.json --reply b.json`. Back on A: `sync import b.json`.
+#[derive(Subcommand, Debug)]
+enum SyncCommand {
+    /// Write this device's snapshot.
+    Export {
+        /// Output file (stdout if omitted).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Plugs to include, comma-separated (all if omitted).
+        #[arg(short, long)]
+        plugs: Option<String>,
+    },
+    /// Merge a peer's snapshot.
+    Import {
+        file: PathBuf,
+        /// Write our snapshot for the peer here first (needed unless the file is a reply).
+        #[arg(short, long)]
+        reply: Option<PathBuf>,
+        /// Conflict strategy: merge, prefer-me, prefer-them, mirror-me, mirror-them.
+        /// Repeat as `plug=strategy` to override one plug. Defaults to merge, or to the
+        /// strategies written in a reply.
+        #[arg(short, long)]
+        strategy: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -240,6 +273,7 @@ fn run(cli: Cli) -> AnyResult<()> {
         Command::Mealz(command) => mealz(&mut core, command),
         Command::Shop(command) => shop(&mut core, command),
         Command::Task(command) => task(&mut core, command),
+        Command::Sync(command) => sync(&mut core, command),
     }
 }
 
@@ -254,6 +288,7 @@ impl Command {
             },
             Command::Shop(c) => !matches!(c, ShopCommand::List),
             Command::Task(c) => !matches!(c, TaskCommand::List),
+            Command::Sync(c) => matches!(c, SyncCommand::Import { .. }),
         }
     }
 }
@@ -406,6 +441,132 @@ fn shop(core: &mut Core, command: ShopCommand) -> AnyResult<()> {
         }
     }
     Ok(())
+}
+
+fn sync(core: &mut Core, command: SyncCommand) -> AnyResult<()> {
+    match command {
+        SyncCommand::Export { output, plugs } => {
+            let plugs = plugs.as_deref().map(parse_list).unwrap_or_default();
+            let plugs: Vec<&str> = plugs.iter().map(String::as_str).collect();
+            let json = core.export(&plugs)?.to_json()?;
+            match output {
+                Some(path) => std::fs::write(path, json)?,
+                None => println!("{json}"),
+            }
+        }
+        SyncCommand::Import {
+            file,
+            reply,
+            strategy,
+        } => {
+            let remote = Snapshot::from_json(&std::fs::read_to_string(file)?)?;
+            let plugs: Vec<String> = remote.plugs.iter().map(|p| p.id.clone()).collect();
+            let mut strategies = if strategy.is_empty() && !remote.strategies.is_empty() {
+                remote.strategies.clone()
+            } else {
+                parse_strategies(&strategy, &plugs, core.device_id(), remote.device_id)?
+            };
+            strategies.retain(|plug, _| plugs.contains(plug));
+
+            let acked_seq = match (&reply, remote.ack) {
+                (Some(path), _) => {
+                    let names: Vec<&str> = plugs.iter().map(String::as_str).collect();
+                    let mut ours = core.export(&names)?;
+                    ours.ack = Some(remote.seq);
+                    ours.strategies = strategies.clone();
+                    std::fs::write(path, ours.to_json()?)?;
+                    println!(
+                        "Reply written to {}: import it on the other device.",
+                        path.display()
+                    );
+                    Some(ours.seq)
+                }
+                (None, Some(ack)) => Some(ack),
+                (None, None) => {
+                    eprintln!(
+                        "Warning: the other device has not received this device's data; \
+                         use --reply to send it."
+                    );
+                    None
+                }
+            };
+            let report = core.merge(
+                &remote,
+                &MergeOptions {
+                    strategies,
+                    acked_seq,
+                },
+            )?;
+            print_report(&report);
+        }
+    }
+    Ok(())
+}
+
+/// `merge`, `prefer-me`, ... for every plug, then `plug=strategy` overrides.
+fn parse_strategies(
+    args: &[String],
+    plugs: &[String],
+    me: Id,
+    them: Id,
+) -> AnyResult<BTreeMap<String, Strategy>> {
+    let parse = |name: &str| -> AnyResult<Strategy> {
+        Ok(match name.trim() {
+            "merge" => Strategy::Merge,
+            "prefer-me" => Strategy::Prefer(me),
+            "prefer-them" => Strategy::Prefer(them),
+            "mirror-me" => Strategy::Mirror(me),
+            "mirror-them" => Strategy::Mirror(them),
+            other => return Err(format!("unknown strategy '{other}'").into()),
+        })
+    };
+    let mut default = Strategy::Merge;
+    let mut overrides = BTreeMap::new();
+    for arg in args {
+        match arg.split_once('=') {
+            Some((plug, name)) => {
+                overrides.insert(plug.trim().to_string(), parse(name)?);
+            }
+            None => default = parse(arg)?,
+        }
+    }
+    let mut strategies: BTreeMap<String, Strategy> =
+        plugs.iter().map(|p| (p.clone(), default)).collect();
+    for (plug, strategy) in overrides {
+        if !plugs.contains(&plug) {
+            return Err(format!("plug '{plug}' is not in the snapshot").into());
+        }
+        strategies.insert(plug, strategy);
+    }
+    Ok(strategies)
+}
+
+fn print_report(report: &MergeReport) {
+    let mut changed = false;
+    for plug in &report.plugs {
+        if let Some(reason) = &plug.skipped {
+            println!("{}: skipped ({reason})", plug.plug);
+            continue;
+        }
+        let parts: Vec<String> = [
+            (plug.inserted, "new"),
+            (plug.updated, "updated"),
+            (plug.conflicts, "conflicts"),
+            (plug.resurrected, "kept despite deletion"),
+            (plug.removed, "removed"),
+        ]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, label)| format!("{n} {label}"))
+        .collect();
+        if !parts.is_empty() {
+            changed = true;
+            println!("{}: {}", plug.plug, parts.join(", "));
+        }
+    }
+    if !changed {
+        println!("Already in sync.");
+    }
 }
 
 fn task(core: &mut Core, command: TaskCommand) -> AnyResult<()> {
@@ -609,6 +770,8 @@ mod tests {
         ] {
             assert!(!writes(read), "{read}");
         }
+        assert!(!writes("sync export"));
+        assert!(writes("sync import a.json"));
         for write in [
             "shop add milk",
             "shop clear",

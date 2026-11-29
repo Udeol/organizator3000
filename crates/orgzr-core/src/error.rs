@@ -82,6 +82,12 @@ pub enum CoreError {
         source: std::io::Error,
     },
 
+    #[error("invalid sync snapshot: {0}")]
+    Snapshot(String),
+
+    #[error("the database is open read-only (the app is running): close the app to sync")]
+    ReadOnly,
+
     #[error("stored device id is invalid: {0}")]
     InvalidDeviceId(String),
 }

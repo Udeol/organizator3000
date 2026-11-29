@@ -6,7 +6,7 @@ pub trait Plug {
 }
 
 /// What a plug declares to the core.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct Manifest {
     /// Stable identifier, also used to record applied migrations. Never rename it.
     pub id: &'static str,
