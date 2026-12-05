@@ -8,5 +8,6 @@ members = [
     "crates/orgzr-shopz",
     "crates/orgzr-taskz",
     "crates/orgzr-app",
+    "crates/orgzr-net",
 ]
 # Shared dependencies can go in [workspace.dependencies] later.

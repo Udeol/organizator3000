@@ -1,0 +1,14 @@
+[package]
+name = "orgzr-net"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+orgzr-core = { version = "0.1.0", path = "../orgzr-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snow = "0.10.3"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"

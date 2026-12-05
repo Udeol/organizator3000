@@ -3,6 +3,9 @@ pub enum CoreError {
     #[error("database error: {0}")]
     Db(#[from] orgzr_kit::rusqlite::Error),
 
+    #[error("invalid device name: {0}")]
+    InvalidName(String),
+
     #[error("invalid manifest for plug '{plug}': {reason}")]
     InvalidManifest { plug: &'static str, reason: String },
 

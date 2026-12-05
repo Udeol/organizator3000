@@ -74,6 +74,15 @@ pub fn lock_path(db: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// A device paired with this one. Local data, never synced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedPeer {
+    pub device_id: Id,
+    pub name: String,
+    pub public_key: [u8; 32],
+    pub paired_at: i64,
+}
+
 /// The main entry point for clients.
 pub struct Core {
     conn: Connection,
@@ -244,6 +253,30 @@ impl Core {
         }
         let manifests: Vec<&Manifest> = self.plugs.iter().collect();
         sync::merge(&mut self.conn, self.device_id, &manifests, remote, options)
+    }
+
+    /// Stored device name, if any.
+    pub fn device_name(&self) -> Result<Option<String>> {
+        todo!()
+    }
+
+    /// Trimmed, 1 to 63 bytes, no control characters; else `CoreError::InvalidName`.
+    pub fn set_device_name(&mut self, _name: &str) -> Result<()> {
+        todo!()
+    }
+
+    pub fn trusted_peers(&self) -> Result<Vec<TrustedPeer>> {
+        todo!()
+    }
+
+    /// Inserts, or replaces the entry with the same `device_id`.
+    pub fn trust_peer(&mut self, _peer: &TrustedPeer) -> Result<()> {
+        todo!()
+    }
+
+    /// Returns false if the peer was not trusted.
+    pub fn remove_peer(&mut self, _device_id: Id) -> Result<bool> {
+        todo!()
     }
 
     /// Meal cards, ideas and plans.

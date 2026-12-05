@@ -178,8 +178,8 @@ All commands accept the global `--db` and `-v`. The key file is `orgzr_net::key_
 ```
 orgzr name                     # prints the device name (stored, else the hostname)
 orgzr name set <name>
-orgzr peer list                # one line per trusted peer: name, short id (8 chars), paired date
-orgzr peer remove <peer>       # <peer> = name or device id prefix (unique match required)
+orgzr peer list                # one line per trusted peer: name, short id (`Id::short()`, last 8 hex), paired date
+orgzr peer remove <peer>       # <peer> = exact name, or device id suffix as `taskz resolve` matches (unique match required)
 orgzr peer listen [--listen <ip:port>] [--no-mdns]
 orgzr peer pair   [--addr <ip:port>] [--no-mdns]
 orgzr sync serve  [--listen <ip:port>] [--no-mdns]
@@ -226,7 +226,7 @@ Identity and core storage
   fails with `NetError::KeyFile` whose reason contains "permission" (any case), and the file is unchanged.
 - AC-4: given a core, when `set_device_name("  Kitchen phone ")` then `device_name()`, then it returns
   `Some("Kitchen phone")`; `set_device_name` with an empty, blank, 64-byte or control-character name fails
-  with `CoreError::InvalidName` and leaves the name unchanged.
+  with `CoreError::InvalidName(reason)` (a `String`) and leaves the name unchanged.
 - AC-5: given a trusted peer, when `trust_peer` is called again with the same `device_id` and a new name and
   key, then `trusted_peers()` holds one entry with the new values; `remove_peer` returns true then false.
 - AC-6: given trusted peers and a device name, when `export` runs, then the snapshot JSON contains neither the
@@ -265,10 +265,10 @@ Sync
   `NetError::MessageTooLarge` and its database is unchanged.
 - AC-18: given a sync listener with `io_timeout` of 200 ms, when a client connects and sends nothing, then
   `sync_serve` fails with `NetError::Timeout` within 2 s.
-- AC-19: given two paired cores that synced one shopping item, and its quantity then set to different values
-  on each side, when the initiator runs `sync_connect` with
-  `strategies = {"shopz": Strategy::Prefer(<initiator device id>), "taskz": Strategy::Merge,
-  "mealz": Strategy::Merge}`, then both databases hold the initiator's quantity, even when the responder's
+- AC-19: given two paired cores that synced one task, and its title then set to different values on each
+  side (`taskz().update` with a `TaskPatch`), when the initiator runs `sync_connect` with
+  `strategies = {"taskz": Strategy::Prefer(<initiator device id>), "shopz": Strategy::Merge,
+  "mealz": Strategy::Merge}`, then both databases hold the initiator's title, even when the responder's
   edit is the more recent one.
 - AC-20: given a trusted raw client that completes the handshake and exchanges valid hellos, then closes the
   connection without sending its snapshot, then `sync_serve` returns an error (any variant) and the
@@ -284,8 +284,8 @@ CLI
 - AC-23: given a pairing where B answers `n`, then both commands exit 1 and `peer list` is empty on both.
 - AC-24: when `orgzr --db a name set Kitchen` then `orgzr --db a name`, then it prints `Kitchen`; on a fresh
   database `orgzr name` prints a non-empty name (the hostname).
-- AC-25: given a peer, when `orgzr peer remove <8-char id prefix>` runs, then `peer list` no longer shows it;
-  with a prefix matching no peer it exits 1 with `Error: no trusted peer matches`.
+- AC-25: given a peer, when `orgzr peer remove <short id as peer list prints it>` runs, then `peer list` no longer shows it;
+  with an id matching no peer it exits 1 with `Error: no trusted peer matches`.
 - AC-26: given the app lock held on the database (read-only debug mode), when `peer pair`, `sync with` or
   `name set` runs, then it exits 1 with `this command writes; close the app first`.
 
