@@ -29,3 +29,4 @@ rust-toolchain
 
 # Tauri generated projects (recreate with `cargo tauri android init`)
 crates/orgzr-app/gen/
+mutants.out*/

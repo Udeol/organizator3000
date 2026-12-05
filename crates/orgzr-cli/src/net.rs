@@ -279,5 +279,10 @@ mod tests {
         assert_eq!(super::date(0), "1970-01-01");
         assert_eq!(super::date(1_700_000_000_000), "2023-11-14");
         assert_eq!(super::date(1_709_164_800_000), "2024-02-29");
+        assert_eq!(super::date(1_704_067_199_000), "2023-12-31");
+        assert_eq!(super::date(1_709_251_200_000), "2024-03-01");
+        assert_eq!(super::date(951_782_400_000), "2000-02-29");
+        assert_eq!(super::date(4_102_444_800_000), "2100-01-01");
+        assert_eq!(super::date(-86_400_000), "1969-12-31");
     }
 }

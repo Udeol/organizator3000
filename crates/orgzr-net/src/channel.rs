@@ -289,3 +289,65 @@ impl Channel {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+
+    fn pair() -> (Channel, Channel) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let timeout = Duration::from_secs(30);
+        thread::scope(|s| {
+            let server = s.spawn(|| {
+                let (stream, _) = listener.accept().unwrap();
+                Channel::handshake(stream, &Identity::generate(), false, timeout).unwrap()
+            });
+            let stream = TcpStream::connect(addr).unwrap();
+            let client = Channel::handshake(stream, &Identity::generate(), true, timeout).unwrap();
+            (client, server.join().unwrap())
+        })
+    }
+
+    fn hello(name: String) -> Msg {
+        Msg::Hello {
+            proto: PROTO,
+            mode: Mode::Sync,
+            device_id: Id::new(),
+            name,
+        }
+    }
+
+    #[test]
+    fn message_of_exactly_the_maximum_size_goes_through() {
+        let base = serde_json::to_vec(&hello(String::new())).unwrap().len();
+        let msg = hello("x".repeat(MAX_MESSAGE - base));
+        let (mut a, mut b) = pair();
+        let received = thread::scope(|s| {
+            let h = s.spawn(|| b.recv_hello(Mode::Sync));
+            a.send(&msg).unwrap();
+            h.join().unwrap()
+        });
+        assert_eq!(received.unwrap().name.len(), MAX_MESSAGE - base);
+    }
+
+    #[test]
+    fn one_byte_over_the_maximum_is_refused_on_send_and_receive() {
+        let base = serde_json::to_vec(&hello(String::new())).unwrap().len();
+        let (mut a, mut b) = pair();
+        let too_big = hello("x".repeat(MAX_MESSAGE + 1 - base));
+        assert!(matches!(
+            a.send(&too_big),
+            Err(NetError::MessageTooLarge { size }) if size == MAX_MESSAGE + 1
+        ));
+        a.send_encrypted(&((MAX_MESSAGE as u32 + 1).to_be_bytes()))
+            .unwrap();
+        assert!(matches!(
+            b.recv(),
+            Err(NetError::MessageTooLarge { size }) if size == MAX_MESSAGE + 1
+        ));
+    }
+}
