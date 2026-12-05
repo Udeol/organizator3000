@@ -265,6 +265,13 @@ Sync
   `NetError::MessageTooLarge` and its database is unchanged.
 - AC-18: given a sync listener with `io_timeout` of 200 ms, when a client connects and sends nothing, then
   `sync_serve` fails with `NetError::Timeout` within 2 s.
+- AC-27: given a sync listener with `io_timeout` of 200 ms, when a client connects, sends a 2-byte Noise frame
+  length announcing 48 bytes, then one byte every 150 ms, then `sync_serve` fails with `NetError::Timeout`
+  within 2 s (`io_timeout` bounds each whole frame, not each `read()` call).
+- AC-30: given a pairing listener, when a raw client completes the handshake and sends a `hello` whose name is
+  64 bytes long (or empty after trimming), then the listener sends `error { protocol }`, fails with
+  `NetError::Protocol(..)`, calls `confirm` never, and stores nothing. A name of 63 bytes is accepted. The rule is
+  the one `set_device_name` applies (trimmed, 1 to 63 bytes, no control characters), in one shared function.
 - AC-19: given two paired cores that synced one task, and its title then set to different values on each
   side (`taskz().update` with a `TaskPatch`), when the initiator runs `sync_connect` with
   `strategies = {"taskz": Strategy::Prefer(<initiator device id>), "shopz": Strategy::Merge,
@@ -286,6 +293,13 @@ CLI
   database `orgzr name` prints a non-empty name (the hostname).
 - AC-25: given a peer, when `orgzr peer remove <short id as peer list prints it>` runs, then `peer list` no longer shows it;
   with an id matching no peer it exits 1 with `Error: no trusted peer matches`.
+- AC-28: given a peer, when `orgzr peer remove <its full hyphenated device id>` runs, then `peer list` no longer
+  shows it (full ids match, as `taskz resolve` accepts them).
+- AC-29: given a peer, when `orgzr sync with <peer> --addr 127.0.0.1:1 --no-mdns -p nosuchplug` runs, then it
+  exits 1 with `Error: unknown plug: nosuchplug` before connecting (no listener needed).
+- AC-31: when `orgzr peer listen --listen 0.0.0.0:0 --no-mdns` runs, then the printed `Listening on <ip:port>`
+  has an IP other than `0.0.0.0` (the local address the OS would use to reach outside, else `127.0.0.1`), and
+  `orgzr --db b peer pair --addr <printed addr> --no-mdns` reaches it.
 - AC-26: given the app lock held on the database (read-only debug mode), when `peer pair`, `sync with` or
   `name set` runs, then it exits 1 with `this command writes; close the app first`.
 
@@ -299,7 +313,7 @@ CLI
 - Wrong mode, wrong protocol version: typed errors (AC-9, AC-10).
 - Unknown or spoofed key, either direction: refused before any snapshot is sent or merged (AC-13 to AC-15).
 - Snapshot above one Noise frame: chunked (AC-16). Absurd announced size: refused (AC-17).
-- Silent or stalled peer: timeout (AC-18). Waiting for the user's answer uses `confirm_timeout`, not
+- Silent or stalled peer: timeout (AC-18, AC-27). Waiting for the user's answer uses `confirm_timeout`, not
   `io_timeout`.
 - Peer gone mid-session before the responder received the initiator's snapshot: no merge on the responder
   (AC-20). Gone after the responder merged: the next sync converges thanks to agreed marks (5a guarantee, not
@@ -308,6 +322,13 @@ CLI
 - App running: network commands refused by the CLI (AC-26).
 - `peer remove` / `sync with` with an ambiguous name or prefix: error listing the matches, exit 1.
 - Plugs with incompatible versions: skipped by the merge engine as today, shown in the report.
+- `sync with -p` naming a plug this device does not have: error before connecting (AC-29).
+- Received peer name invalid (empty, over 63 bytes, control characters): `error { protocol }` (AC-30).
+- `trust_peer` replaces in one atomic statement (SQLite `INSERT OR REPLACE` drops rows conflicting on the id or
+  the key): a failed write never loses the previous entry.
+- One-sided pairing at the edge of `confirm_timeout` (one side reads the other's yes just as the other times
+  out): one side trusts, the other does not; syncs fail with `UntrustedPeer` until the users pair again.
+  Accepted (fixing it needs a third message).
 
 ## Decisions
 
@@ -318,7 +339,15 @@ CLI
   handshake uses it; the user agreed on 2026-12-05. OS keychain later.
 - Trusted peers and device name are local core data (`_orgzr_trusted`, `_orgzr_meta`), never synced: each
   device decides whom it trusts.
-- Pairing code from the handshake hash: a man in the middle gets a different hash, so the codes differ.
+- Pairing code from the handshake hash: a passive or naive man in the middle gets a different hash, so the
+  codes differ. Known limit (reviewer, 2026-12-05): the code is only 20 bits with no commitment, so an active
+  attacker on the LAN can grind static keys (~10^6 tries) until the codes match. User decision 2026-12-05:
+  accepted for 5b (CLI, home use); a commit-reveal step (initiator sends H(n_i), responder sends n_r,
+  initiator reveals n_i, code = H(handshake_hash || n_i || n_r) mod 10^6) is required before 5c ships pairing
+  in the app.
+- `sync serve` applies the initiator's strategies, `mirror-*` included: any paired device can make the serving
+  device drop rows only it holds. Intended (user decision 2026-12-05); stated in the README and in
+  `sync serve --help`.
 - Blocking std TCP, one session per command: a CLI session is one exchange; no async runtime to carry into the
   Tauri app later. Rejected: tokio.
 - `--no-mdns` and `--addr`/`--listen`: tests and networks where multicast is blocked work without discovery,
