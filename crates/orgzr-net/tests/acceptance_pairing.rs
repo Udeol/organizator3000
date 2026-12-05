@@ -183,3 +183,64 @@ fn ac_10_raw_responder_proto_2_for_pairing_client() {
     expect_incompatible(err_of(result));
     assert!(b.trusted_peers().unwrap().is_empty());
 }
+
+/// Runs a pairing listener against a raw client whose hello carries `name`.
+/// Returns the listener result, the raw reply (if any), whether `confirm` ran, and the
+/// listener's trusted peers.
+fn pair_with_raw_name(
+    name: &str,
+) -> (
+    Result<orgzr_core::TrustedPeer, NetError>,
+    Option<serde_json::Value>,
+    bool,
+    usize,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut a, ida) = device();
+    let (listener, addr) = loopback();
+    let o = opts();
+    let keys = raw_keys();
+    let called = AtomicBool::new(false);
+    let (result, reply) = thread::scope(|s| {
+        let h = s.spawn(|| {
+            pair_listen(&listener, &mut a, &ida, "Alice", &o, |_| {
+                called.store(true, Ordering::SeqCst);
+                false
+            })
+        });
+        let mut raw = Raw::connect(addr, &keys);
+        raw.hello(1, "pair", Id::new(), name);
+        let reply = raw.recv().ok();
+        (h.join().unwrap(), reply)
+    });
+    let n = a.trusted_peers().unwrap().len();
+    (result, reply, called.load(Ordering::SeqCst), n)
+}
+
+#[test]
+fn ac_30_invalid_peer_names_are_refused_with_protocol_error() {
+    for name in [
+        "a".repeat(64),
+        String::new(),
+        "   ".to_string(),
+        "a\u{7}b".to_string(),
+    ] {
+        let (result, reply, called, stored) = pair_with_raw_name(&name);
+        let reply = reply.unwrap_or_else(|| panic!("no reply for {name:?}"));
+        assert_eq!(reply["type"], "error", "{name:?}: {reply}");
+        assert_eq!(reply["reason"], "protocol", "{name:?}: {reply}");
+        assert!(matches!(err_of(result), NetError::Protocol(_)), "{name:?}");
+        assert!(!called, "confirm must not be called for {name:?}");
+        assert_eq!(stored, 0, "{name:?}");
+    }
+}
+
+#[test]
+fn ac_30_name_of_63_bytes_is_accepted() {
+    let (result, reply, called, _) = pair_with_raw_name(&"a".repeat(63));
+    assert!(called, "confirm must be called for a 63-byte name");
+    if let Some(r) = reply {
+        assert_ne!(r["reason"], "protocol", "{r}");
+    }
+    assert!(!matches!(err_of(result), NetError::Protocol(_)));
+}

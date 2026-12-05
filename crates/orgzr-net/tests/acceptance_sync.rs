@@ -320,3 +320,37 @@ fn ac_20_initiator_gone_before_snapshot_changes_nothing() {
     assert!(result.is_err());
     assert_eq!(state(&a), before);
 }
+
+#[test]
+fn ac_27_trickled_frame_times_out_as_a_whole() {
+    use std::io::Write;
+    let (mut a, ida) = device();
+    let (listener, addr) = loopback();
+    let o = Options {
+        io_timeout: Duration::from_millis(200),
+        confirm_timeout: Duration::from_secs(5),
+    };
+    let (result, elapsed) = thread::scope(|s| {
+        let h = s.spawn(|| {
+            let start = Instant::now();
+            let r = sync_serve(&listener, &mut a, &ida, &o);
+            (r, start.elapsed())
+        });
+        let mut stream = TcpStream::connect(addr).unwrap();
+        // Announce a 48-byte frame, then trickle one byte every 150 ms (each read() is
+        // under 200 ms, but the whole frame takes ~7 s).
+        let _ = stream.write_all(&48u16.to_be_bytes());
+        for _ in 0..48 {
+            if h.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(150));
+            if stream.write_all(&[0u8]).is_err() {
+                break;
+            }
+        }
+        h.join().unwrap()
+    });
+    assert!(matches!(err_of(result), NetError::Timeout));
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+}

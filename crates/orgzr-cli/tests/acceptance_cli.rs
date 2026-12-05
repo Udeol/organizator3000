@@ -397,3 +397,85 @@ fn ac_26_network_and_name_commands_are_refused_while_the_app_runs() {
         );
     }
 }
+
+#[test]
+fn ac_28_peer_remove_by_full_hyphenated_id() {
+    let dir = TempDir::new();
+    let a = dir.db("a");
+    let peer_id = Id::new();
+    {
+        let mut core = Core::open(&a).unwrap();
+        core.trust_peer(&TrustedPeer {
+            device_id: peer_id,
+            name: "Bob".to_string(),
+            public_key: [6u8; 32],
+            paired_at: 1_700_000_000_000,
+        })
+        .unwrap();
+    }
+    let full = peer_id.to_string();
+    assert_eq!(full.matches('-').count(), 4, "{full}");
+    assert!(ok(&a, &["peer", "list"]).stdout.contains("Bob"));
+    ok(&a, &["peer", "remove", &full]);
+    assert!(!ok(&a, &["peer", "list"]).stdout.contains("Bob"));
+}
+
+#[test]
+fn ac_29_sync_with_unknown_plug_fails_before_connecting() {
+    let dir = TempDir::new();
+    let a = dir.db("a");
+    {
+        let mut core = Core::open(&a).unwrap();
+        core.trust_peer(&TrustedPeer {
+            device_id: Id::new(),
+            name: "Bob".to_string(),
+            public_key: [7u8; 32],
+            paired_at: 1_700_000_000_000,
+        })
+        .unwrap();
+    }
+    let out = run(
+        &a,
+        &[
+            "sync",
+            "with",
+            "Bob",
+            "--addr",
+            "127.0.0.1:1",
+            "--no-mdns",
+            "-p",
+            "nosuchplug",
+        ],
+    );
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("Error: unknown plug: nosuchplug"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn ac_31_listen_on_wildcard_prints_a_reachable_address() {
+    let dir = TempDir::new();
+    let (a, b) = (dir.db("a"), dir.db("b"));
+    ok(&a, &["name", "set", "Alice"]);
+    ok(&b, &["name", "set", "Bob"]);
+    let listener = spawn(
+        &a,
+        &["peer", "listen", "--listen", "0.0.0.0:0", "--no-mdns"],
+        Some("y\n"),
+    );
+    let addr = listener.listen_addr();
+    let sock: std::net::SocketAddr = addr.parse().unwrap_or_else(|e| panic!("{addr:?}: {e}"));
+    assert!(!sock.ip().is_unspecified(), "printed {addr}");
+    let connector = spawn(
+        &b,
+        &["peer", "pair", "--addr", &addr, "--no-mdns"],
+        Some("y\n"),
+    );
+    let out_b = connector.finish();
+    let out_a = listener.finish();
+    assert_eq!(out_b.code, Some(0), "{}{}", out_b.stdout, out_b.stderr);
+    assert_eq!(out_a.code, Some(0), "{}{}", out_a.stdout, out_a.stderr);
+}
