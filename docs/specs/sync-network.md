@@ -130,16 +130,35 @@ paired_at INTEGER NOT NULL)`, created by the core schema like `_orgzr_meta`. Nei
 
 1. TCP connection. Every frame: 2-byte big-endian length, then that many bytes (at most 65535).
 2. Noise handshake `Noise_XX_25519_ChaChaPoly_BLAKE2s`, prologue `orgzr/1`, initiator = the connecting side.
-3. Application messages are JSON, encrypted. A message longer than one Noise frame is sent as: one frame with
-   its total length (4-byte big-endian, encrypted), then chunks of at most 65519 plaintext bytes, each
-   encrypted in its own frame. A total length above 64 MiB is refused with `MessageTooLarge` before reading
-   the chunks.
-4. Messages (`serde` tag `type`):
-   - `hello { proto, mode, device_id, name }`: first message from each side, initiator first.
-   - `confirm { accepted }`: pairing only, each side after its user answered.
-   - `snapshot { snapshot }`: sync only.
-   - `error { reason }`: either side, then it closes. Reasons: `wrong_mode`, `untrusted`, `protocol`,
-     `incompatible`, `rejected`, `internal`.
+   All three handshake messages carry an empty payload.
+3. Every application message, whatever its size, is sent the same way: one frame holding its plaintext
+   length (4-byte big-endian `u32`, encrypted), then the UTF-8 JSON in chunks of at most 65519 plaintext
+   bytes, each encrypted in its own frame (an empty message has no chunk). A length above 64 MiB is refused
+   with `MessageTooLarge` before any chunk is read.
+4. Messages are JSON objects with a `type` field (`serde` internally tagged, snake_case). `Id` is the
+   hyphenated UUID string. Exact shapes:
+   - `{"type":"hello","proto":1,"mode":"pair"|"sync","device_id":"<uuid>","name":"<name>"}`
+   - `{"type":"confirm","accepted":true|false}`: pairing only.
+   - `{"type":"snapshot","snapshot":<Snapshot JSON as Snapshot::to_json writes it>}`: sync only.
+   - `{"type":"error","reason":"wrong_mode"|"untrusted"|"protocol"|"incompatible"|"rejected"|"internal"}`:
+     either side, then it closes.
+
+   Order after the handshake: the initiator sends its `hello`. The responder checks, in this order, `proto`
+   (else `incompatible`), `mode` (else `wrong_mode`), and in sync mode trust (step 7, else `untrusted`); on
+   failure it sends `error` and closes, else it sends its own `hello`. The initiator runs the same checks on
+   the responder's `hello`, and on failure sends `error` and closes. A malformed or unexpected message gives
+   `error { protocol }`.
+
+   Each side returns the typed error matching what it detected or received:
+
+   | Wire reason / local check | `NetError`                                   |
+   |---------------------------|----------------------------------------------|
+   | `incompatible`            | `IncompatibleProtocol { ours, theirs }` (the side receiving the error reports `theirs: 0` if unknown) |
+   | `wrong_mode`              | `WrongMode`                                  |
+   | `untrusted`               | `UntrustedPeer`                              |
+   | `rejected` / a `confirm { accepted: false }` | `PairingRejected`        |
+   | `protocol`                | `Protocol(..)`                               |
+   | `internal`                | `Remote("internal")`                         |
 5. Pairing code: first 4 bytes of the Noise handshake hash as a big-endian `u32`, modulo 1 000 000, written as
    6 digits with leading zeros. Both sides compute it from the same hash.
 6. Pairing: hellos exchanged; each side calls `confirm` with the code and the other's name and id; each sends
@@ -184,7 +203,19 @@ orgzr sync with <peer> [--addr <ip:port>] [--no-mdns] [-p plugs] [-s strategy]..
 
 Tests run over loopback TCP (`127.0.0.1:0`), without mDNS, with two databases in a temp directory.
 Library-level tests live in `crates/orgzr-net/tests/acceptance_*.rs`, CLI-level tests in
-`crates/orgzr-cli/tests/acceptance_*.rs`.
+`crates/orgzr-cli/tests/acceptance_*.rs` (binary `orgzr`, `CARGO_BIN_EXE_orgzr`). Test conventions:
+- Data is written through the public plug APIs (`core.shopz().add(NewItem::new(..))`, `core.taskz().add(..)`)
+  or the CLI (`shop add <name>`, `shop list`).
+- "Converge" means: `export(&[])` on both cores gives, for every plug and table, the same set of
+  `(row id, values)`; clocks and `seq` are ignored. Tests write this helper themselves (the 5a helpers are
+  private to `orgzr-core`).
+- "Database unchanged" means: `export(&[])` before and after is equal in full (rows, clocks, `seq`, marks),
+  and `trusted_peers()` is equal.
+- Raw-protocol tests (AC-10, AC-17, AC-20) build their own client with `snow` as a dev-dependency, following
+  the wire protocol above; a raw client that must be trusted generates its key with `snow` and is registered
+  with `trust_peer`.
+- The app lock (AC-26) is held by the test calling `Core::open_app` on the database and keeping it alive.
+- CLI tests run `name set` on each database first (both default to the same hostname).
 
 Identity and core storage
 - AC-1: given no key file, when `Identity::load_or_create(path)` runs, then the file exists, holds 32 bytes,
@@ -192,7 +223,7 @@ Identity and core storage
 - AC-2: given a key file of a size other than 32 bytes, when `load_or_create` runs, then it fails with
   `NetError::KeyFile` and the file is unchanged.
 - AC-3: given a key file readable by group or others (e.g. mode 0644), when `load_or_create` runs, then it
-  fails with `NetError::KeyFile` whose reason mentions the permissions, and the file is unchanged.
+  fails with `NetError::KeyFile` whose reason contains "permission" (any case), and the file is unchanged.
 - AC-4: given a core, when `set_device_name("  Kitchen phone ")` then `device_name()`, then it returns
   `Some("Kitchen phone")`; `set_device_name` with an empty, blank, 64-byte or control-character name fails
   with `CoreError::InvalidName` and leaves the name unchanged.
@@ -220,21 +251,28 @@ Sync
 - AC-12: given two paired cores that just synced, when they sync again with no edits, then both reports show
   no inserted, updated, conflicting, resurrected or removed values.
 - AC-13: given a core that never paired with the listener, when it runs `sync_connect`, then both sides fail
-  with `NetError::UntrustedPeer` and neither database changes (no row, clock or mark written).
+  with `NetError::UntrustedPeer` and neither database changes (as defined above).
 - AC-14: given A paired with B, and C holding a copy of B's database but its own key (spoofed device id), when
   C connects to A's sync listener, then both fail with `NetError::UntrustedPeer` and A's database is unchanged.
-- AC-15: given A paired with B, when A runs `sync_connect` to a listener that is not B (another key), then A
-  fails with `NetError::UntrustedPeer` before sending its snapshot, and A's database is unchanged.
+- AC-15: given A paired with B, and an impostor I with its own key that trusts A's key, when A runs
+  `sync_connect` with `peer = B` to I's `sync_serve`, then A fails with `NetError::UntrustedPeer`, I's
+  `sync_serve` fails without having received a snapshot (I's database is unchanged), and A's database is
+  unchanged.
 - AC-16: given two paired cores where one holds a snapshot larger than 1 MiB (e.g. 2000 tasks with long
   notes), when they sync, then both converge.
-- AC-17: given a sync listener, when a client sends a message announcing a total length above 64 MiB, then
-  the listener fails with `NetError::MessageTooLarge` and its database is unchanged.
+- AC-17: given a sync listener and a trusted raw client that completes the handshake and exchanges valid
+  hellos, when the client announces a snapshot message length above 64 MiB, then the listener fails with
+  `NetError::MessageTooLarge` and its database is unchanged.
 - AC-18: given a sync listener with `io_timeout` of 200 ms, when a client connects and sends nothing, then
   `sync_serve` fails with `NetError::Timeout` within 2 s.
-- AC-19: given `sync_connect` with `strategies = {shopz: Prefer(initiator)}` and a column changed on both
-  sides, then both databases hold the initiator's value (the responder used the initiator's strategies).
-- AC-20: given a trusted initiator that disconnects after the handshake without sending its snapshot, then
-  `sync_serve` fails and the listener's database is unchanged.
+- AC-19: given two paired cores that synced one shopping item, and its quantity then set to different values
+  on each side, when the initiator runs `sync_connect` with
+  `strategies = {"shopz": Strategy::Prefer(<initiator device id>), "taskz": Strategy::Merge,
+  "mealz": Strategy::Merge}`, then both databases hold the initiator's quantity, even when the responder's
+  edit is the more recent one.
+- AC-20: given a trusted raw client that completes the handshake and exchanges valid hellos, then closes the
+  connection without sending its snapshot, then `sync_serve` returns an error (any variant) and the
+  listener's database is unchanged.
 
 CLI
 - AC-21: given two databases, when `orgzr --db a peer listen --listen 127.0.0.1:0 --no-mdns` runs and
