@@ -1,0 +1,291 @@
+//! Framing, the Noise handshake and typed messages (wire protocol v1).
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+use orgzr_core::Snapshot;
+use orgzr_core::kit::Id;
+use serde::{Deserialize, Serialize};
+
+use crate::{Identity, Mode, NetError};
+
+pub(crate) const PROTO: u32 = 1;
+pub(crate) const PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+const MAX_MESSAGE: usize = 64 << 20;
+/// A Noise frame holds 65535 bytes, 16 of them the authentication tag.
+const CHUNK: usize = 65519;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Msg {
+    Hello {
+        proto: u32,
+        mode: Mode,
+        device_id: Id,
+        name: String,
+    },
+    Confirm {
+        accepted: bool,
+    },
+    Snapshot {
+        snapshot: Box<Snapshot>,
+    },
+    Error {
+        reason: Reason,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Reason {
+    WrongMode,
+    Untrusted,
+    Protocol,
+    Incompatible,
+    Rejected,
+    Internal,
+}
+
+impl From<Reason> for NetError {
+    fn from(reason: Reason) -> NetError {
+        match reason {
+            Reason::WrongMode => NetError::WrongMode,
+            Reason::Untrusted => NetError::UntrustedPeer,
+            Reason::Protocol => NetError::Protocol("the other device rejected a message".into()),
+            Reason::Incompatible => NetError::IncompatibleProtocol {
+                ours: PROTO,
+                theirs: 0,
+            },
+            Reason::Rejected => NetError::PairingRejected,
+            Reason::Internal => NetError::Remote("internal".into()),
+        }
+    }
+}
+
+pub(crate) struct Hello {
+    pub device_id: Id,
+    pub name: String,
+}
+
+fn map_io(e: std::io::Error) -> NetError {
+    match e.kind() {
+        ErrorKind::WouldBlock | ErrorKind::TimedOut => NetError::Timeout,
+        _ => NetError::Io(e),
+    }
+}
+
+fn hs_err(e: snow::Error) -> NetError {
+    NetError::Handshake(e.to_string())
+}
+
+fn write_frame(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), NetError> {
+    let len = u16::try_from(bytes.len()).expect("a Noise message fits one frame");
+    stream.write_all(&len.to_be_bytes()).map_err(map_io)?;
+    stream.write_all(bytes).map_err(map_io)
+}
+
+fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>, NetError> {
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len).map_err(map_io)?;
+    let mut buf = vec![0u8; u16::from_be_bytes(len).into()];
+    stream.read_exact(&mut buf).map_err(map_io)?;
+    Ok(buf)
+}
+
+/// An encrypted connection to the other device.
+pub(crate) struct Channel {
+    stream: TcpStream,
+    noise: snow::TransportState,
+    hash: Vec<u8>,
+    pub remote_key: [u8; 32],
+}
+
+impl Channel {
+    /// Noise XX with empty payloads; the connecting side is the initiator.
+    pub fn handshake(
+        mut stream: TcpStream,
+        id: &Identity,
+        initiator: bool,
+        io_timeout: Duration,
+    ) -> Result<Channel, NetError> {
+        stream.set_read_timeout(Some(io_timeout))?;
+        stream.set_write_timeout(Some(io_timeout))?;
+        let builder = snow::Builder::new(PATTERN.parse().map_err(hs_err)?)
+            .prologue(b"orgzr/1")
+            .map_err(hs_err)?
+            .local_private_key(&id.secret)
+            .map_err(hs_err)?;
+        let mut hs = if initiator {
+            builder.build_initiator()
+        } else {
+            builder.build_responder()
+        }
+        .map_err(hs_err)?;
+        let mut buf = vec![0u8; 65535];
+        for step in 0..3 {
+            // The initiator writes messages 1 and 3, the responder message 2.
+            if (step % 2 == 0) == initiator {
+                let n = hs.write_message(&[], &mut buf).map_err(hs_err)?;
+                write_frame(&mut stream, &buf[..n])?;
+            } else {
+                hs.read_message(&read_frame(&mut stream)?, &mut buf)
+                    .map_err(hs_err)?;
+            }
+        }
+        let remote_key = hs
+            .get_remote_static()
+            .and_then(|k| k.try_into().ok())
+            .ok_or_else(|| NetError::Handshake("no static key".into()))?;
+        let hash = hs.get_handshake_hash().to_vec();
+        Ok(Channel {
+            stream,
+            noise: hs.into_transport_mode().map_err(hs_err)?,
+            hash,
+            remote_key,
+        })
+    }
+
+    /// The 6 digits both users compare during pairing.
+    pub fn code(&self) -> String {
+        let n = u32::from_be_bytes(self.hash[..4].try_into().expect("hash has 32 bytes"));
+        format!("{:06}", n % 1_000_000)
+    }
+
+    pub fn set_read_timeout(&self, timeout: Duration) -> Result<(), NetError> {
+        Ok(self.stream.set_read_timeout(Some(timeout))?)
+    }
+
+    fn send_encrypted(&mut self, plain: &[u8]) -> Result<(), NetError> {
+        let mut buf = vec![0u8; plain.len() + 16];
+        let n = self
+            .noise
+            .write_message(plain, &mut buf)
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+        write_frame(&mut self.stream, &buf[..n])
+    }
+
+    fn recv_encrypted(&mut self) -> Result<Vec<u8>, NetError> {
+        let frame = read_frame(&mut self.stream)?;
+        let mut buf = vec![0u8; frame.len()];
+        let n = self
+            .noise
+            .read_message(&frame, &mut buf)
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    fn send(&mut self, msg: &Msg) -> Result<(), NetError> {
+        let bytes = serde_json::to_vec(msg).map_err(|e| NetError::Protocol(e.to_string()))?;
+        if bytes.len() > MAX_MESSAGE {
+            return Err(NetError::MessageTooLarge { size: bytes.len() });
+        }
+        self.send_encrypted(&(bytes.len() as u32).to_be_bytes())?;
+        bytes.chunks(CHUNK).try_for_each(|c| self.send_encrypted(c))
+    }
+
+    /// Next message; an `error` message from the other side becomes the matching error.
+    fn recv(&mut self) -> Result<Msg, NetError> {
+        let len: [u8; 4] = self
+            .recv_encrypted()?
+            .try_into()
+            .map_err(|_| NetError::Protocol("bad length frame".into()))?;
+        let len = u32::from_be_bytes(len) as usize;
+        if len > MAX_MESSAGE {
+            return Err(NetError::MessageTooLarge { size: len });
+        }
+        let mut bytes = Vec::with_capacity(len);
+        while bytes.len() < len {
+            bytes.extend(self.recv_encrypted()?);
+        }
+        if bytes.len() != len {
+            return self.fail(Reason::Protocol, NetError::Protocol("bad chunk".into()));
+        }
+        match serde_json::from_slice(&bytes) {
+            Ok(Msg::Error { reason }) => Err(reason.into()),
+            Ok(msg) => Ok(msg),
+            Err(e) => self.fail(Reason::Protocol, NetError::Protocol(e.to_string())),
+        }
+    }
+
+    /// Tells the other side why, then returns the local error.
+    pub fn fail<T>(&mut self, reason: Reason, error: NetError) -> Result<T, NetError> {
+        let _ = self.send(&Msg::Error { reason });
+        Err(error)
+    }
+
+    /// Reports a core failure to the other side as `internal`.
+    pub fn or_internal<T>(&mut self, result: orgzr_core::Result<T>) -> Result<T, NetError> {
+        match result {
+            Ok(v) => Ok(v),
+            Err(e) => self.fail(Reason::Internal, e.into()),
+        }
+    }
+
+    pub fn send_hello(&mut self, mode: Mode, device_id: Id, name: &str) -> Result<(), NetError> {
+        self.send(&Msg::Hello {
+            proto: PROTO,
+            mode,
+            device_id,
+            name: name.to_string(),
+        })
+    }
+
+    /// Receives a hello and checks protocol version, then mode.
+    pub fn recv_hello(&mut self, mode: Mode) -> Result<Hello, NetError> {
+        match self.recv()? {
+            Msg::Hello { proto, .. } if proto != PROTO => self.fail(
+                Reason::Incompatible,
+                NetError::IncompatibleProtocol {
+                    ours: PROTO,
+                    theirs: proto,
+                },
+            ),
+            Msg::Hello { mode: m, .. } if m != mode => {
+                self.fail(Reason::WrongMode, NetError::WrongMode)
+            }
+            Msg::Hello {
+                device_id, name, ..
+            } => Ok(Hello {
+                device_id,
+                // The name is shown in a terminal: no control characters.
+                name: name.chars().filter(|c| !c.is_control()).collect(),
+            }),
+            _ => self.unexpected(),
+        }
+    }
+
+    pub fn send_confirm(&mut self, accepted: bool) -> Result<(), NetError> {
+        self.send(&Msg::Confirm { accepted })
+    }
+
+    pub fn recv_confirm(&mut self) -> Result<bool, NetError> {
+        match self.recv()? {
+            Msg::Confirm { accepted } => Ok(accepted),
+            _ => self.unexpected(),
+        }
+    }
+
+    pub fn send_snapshot(&mut self, snapshot: Snapshot) -> Result<(), NetError> {
+        self.send(&Msg::Snapshot {
+            snapshot: Box::new(snapshot),
+        })
+    }
+
+    pub fn recv_snapshot(&mut self) -> Result<Snapshot, NetError> {
+        match self.recv()? {
+            Msg::Snapshot { snapshot } if snapshot.format == orgzr_core::sync::FORMAT => {
+                Ok(*snapshot)
+            }
+            _ => self.unexpected(),
+        }
+    }
+
+    fn unexpected<T>(&mut self) -> Result<T, NetError> {
+        self.fail(
+            Reason::Protocol,
+            NetError::Protocol("unexpected message".into()),
+        )
+    }
+}

@@ -48,7 +48,7 @@ const DELETED: &str = "deleted";
 const TRIGGER_PREFIX: &str = "_orgzr_clock_";
 const NEXT_SEQ: &str = "(SELECT COALESCE(MAX(seq), 0) + 1 FROM _orgzr_clock)";
 /// Snapshot format version, bumped on incompatible changes to [`Snapshot`].
-const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 1;
 
 // --- Public types ---
 

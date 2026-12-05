@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 clap = { version = "4.5.46", features = ["derive"] }
+gethostname = "1.1.0"
 orgzr-core = { version = "0.1.0", path = "../orgzr-core" }
 rand = "0.9"
 
