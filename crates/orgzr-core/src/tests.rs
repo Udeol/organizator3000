@@ -849,6 +849,8 @@ fn device_name_is_trimmed_and_validated() {
         core.device_name().unwrap().as_deref(),
         Some("Kitchen phone")
     );
+    core.set_device_name(&"x".repeat(63)).unwrap();
+    core.set_device_name("  Kitchen phone ").unwrap();
     for bad in ["", "   ", &"x".repeat(64), "a\nb"] {
         assert!(matches!(
             core.set_device_name(bad),
