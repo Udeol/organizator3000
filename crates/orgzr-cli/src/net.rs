@@ -1,0 +1,283 @@
+//! Network commands: device name, trusted peers, pairing and sync over the local network.
+
+use std::io::{BufRead, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::Path;
+use std::time::Duration;
+
+use clap::{Args, Subcommand};
+use orgzr_core::{Core, TrustedPeer};
+use orgzr_net::{Advertisement, Identity, Mode, Options, PairingRequest};
+
+use crate::{AnyResult, parse_list, parse_strategies, print_report};
+
+const BROWSE_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Subcommand, Debug)]
+pub enum NameCommand {
+    /// Change the device name.
+    Set { name: String },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PeerCommand {
+    /// List trusted peers.
+    List,
+    /// Stop trusting a peer (exact name, or the end of its device id).
+    Remove { peer: String },
+    /// Wait for another device to pair with this one.
+    Listen(ListenArgs),
+    /// Pair with a device that is waiting (`peer listen`).
+    Pair(ConnectArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ListenArgs {
+    /// Address to listen on.
+    #[arg(long, default_value = "0.0.0.0:0")]
+    listen: SocketAddr,
+    /// Do not advertise on the local network.
+    #[arg(long)]
+    no_mdns: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ConnectArgs {
+    /// Address of the other device (found through mDNS if omitted).
+    #[arg(long)]
+    addr: Option<SocketAddr>,
+    /// Do not browse the local network.
+    #[arg(long)]
+    no_mdns: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct WithArgs {
+    /// Trusted peer: exact name, or the end of its device id.
+    pub peer: String,
+    #[command(flatten)]
+    connect: ConnectArgs,
+    /// Plugs to sync, comma-separated (all if omitted).
+    #[arg(short, long)]
+    plugs: Option<String>,
+    /// Conflict strategy, as for `sync import`.
+    #[arg(short, long)]
+    strategy: Vec<String>,
+}
+
+pub fn name(core: &mut Core, command: Option<NameCommand>) -> AnyResult<()> {
+    match command {
+        Some(NameCommand::Set { name }) => core.set_device_name(&name)?,
+        None => println!("{}", device_name(core)?),
+    }
+    Ok(())
+}
+
+fn device_name(core: &Core) -> AnyResult<String> {
+    Ok(match core.device_name()? {
+        Some(name) => name,
+        None => gethostname::gethostname().to_string_lossy().into_owned(),
+    })
+}
+
+pub fn peer(core: &mut Core, db: &Path, command: PeerCommand) -> AnyResult<()> {
+    match command {
+        PeerCommand::List => list(core)?,
+        PeerCommand::Remove { peer } => {
+            let peer = resolve_peer(core, &peer)?;
+            core.remove_peer(peer.device_id)?;
+            println!("Removed {}.", peer.name);
+        }
+        PeerCommand::Listen(args) => {
+            let (listener, _advert) = listen(core, &args, Mode::Pair)?;
+            let id = Identity::load_or_create(&orgzr_net::key_path(db))?;
+            let name = device_name(core)?;
+            let peer =
+                orgzr_net::pair_listen(&listener, core, &id, &name, &Options::default(), ask)?;
+            println!("Paired with {}.", peer.name);
+        }
+        PeerCommand::Pair(args) => {
+            let id = Identity::load_or_create(&orgzr_net::key_path(db))?;
+            let addr = match args.addr {
+                Some(addr) => addr,
+                None => find_pairing_listener(core, &args)?,
+            };
+            let name = device_name(core)?;
+            let peer = orgzr_net::pair_connect(addr, core, &id, &name, &Options::default(), ask)?;
+            println!("Paired with {}.", peer.name);
+        }
+    }
+    Ok(())
+}
+
+pub fn sync_serve(core: &mut Core, db: &Path, args: &ListenArgs) -> AnyResult<()> {
+    let (listener, _advert) = listen(core, args, Mode::Sync)?;
+    let id = Identity::load_or_create(&orgzr_net::key_path(db))?;
+    let report = orgzr_net::sync_serve(&listener, core, &id, &Options::default())?;
+    println!("Synced with {}.", report.peer.name);
+    print_report(&report.merge);
+    Ok(())
+}
+
+pub fn sync_with(core: &mut Core, db: &Path, args: WithArgs) -> AnyResult<()> {
+    let peer = resolve_peer(core, &args.peer)?;
+    let id = Identity::load_or_create(&orgzr_net::key_path(db))?;
+    let addr = match args.connect.addr {
+        Some(addr) => addr,
+        None => find_sync_listener(&peer, &args.connect)?,
+    };
+    let plugs = args.plugs.as_deref().map(parse_list).unwrap_or_default();
+    let plugs: Vec<&str> = plugs.iter().map(String::as_str).collect();
+    let all: Vec<String> = core
+        .export(&plugs)?
+        .plugs
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    let strategies = parse_strategies(&args.strategy, &all, core.device_id(), peer.device_id)?;
+    let report = orgzr_net::sync_connect(
+        addr,
+        core,
+        &id,
+        peer.device_id,
+        &plugs,
+        strategies,
+        &Options::default(),
+    )?;
+    println!("Synced with {}.", report.peer.name);
+    print_report(&report.merge);
+    Ok(())
+}
+
+fn list(core: &Core) -> AnyResult<()> {
+    let peers = core.trusted_peers()?;
+    if peers.is_empty() {
+        println!("No trusted peers.");
+    }
+    for p in peers {
+        println!(
+            "{}  [{}]  paired {}",
+            p.name,
+            p.device_id.short(),
+            date(p.paired_at)
+        );
+    }
+    Ok(())
+}
+
+/// `YYYY-MM-DD` (UTC) of a millisecond timestamp.
+fn date(ms: i64) -> String {
+    // Civil-from-days (H. Hinnant), valid for the whole range of dates used here.
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// An exact name wins; otherwise the end of the device id (at least 4 hex digits).
+fn resolve_peer(core: &Core, input: &str) -> AnyResult<TrustedPeer> {
+    let peers = core.trusted_peers()?;
+    let by_name: Vec<&TrustedPeer> = peers.iter().filter(|p| p.name == input).collect();
+    let needle = input.trim().to_lowercase();
+    let by_id: Vec<&TrustedPeer> = peers
+        .iter()
+        .filter(|p| {
+            needle.len() >= 4
+                && needle.chars().all(|c| c.is_ascii_hexdigit())
+                && p.device_id.to_string().replace('-', "").ends_with(&needle)
+        })
+        .collect();
+    let matches = if by_name.is_empty() { by_id } else { by_name };
+    match matches.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(format!("no trusted peer matches '{input}'").into()),
+        many => {
+            let names: Vec<String> = many
+                .iter()
+                .map(|p| format!("{} [{}]", p.name, p.device_id.short()))
+                .collect();
+            Err(format!("'{input}' matches several peers: {}", names.join(", ")).into())
+        }
+    }
+}
+
+/// Binds, prints the address, and advertises until the returned guard is dropped.
+fn listen(
+    core: &Core,
+    args: &ListenArgs,
+    mode: Mode,
+) -> AnyResult<(TcpListener, Option<Advertisement>)> {
+    let listener = TcpListener::bind(args.listen)?;
+    let local = listener.local_addr()?;
+    println!("Listening on {local}");
+    let advert = if args.no_mdns {
+        None
+    } else {
+        let name = device_name(core)?;
+        Some(orgzr_net::advertise(
+            &name,
+            core.device_id(),
+            mode,
+            local.port(),
+        )?)
+    };
+    Ok((listener, advert))
+}
+
+fn find_pairing_listener(core: &Core, args: &ConnectArgs) -> AnyResult<SocketAddr> {
+    let mut found = browse(Mode::Pair, args)?;
+    found.retain(|f| f.device_id != core.device_id());
+    match found.as_slice() {
+        [one] => Ok(one.addr),
+        [] => Err("no device in pairing mode found".into()),
+        many => {
+            let names: Vec<&str> = many.iter().map(|f| f.name.as_str()).collect();
+            Err(format!(
+                "several devices in pairing mode ({}): use --addr",
+                names.join(", ")
+            )
+            .into())
+        }
+    }
+}
+
+fn find_sync_listener(peer: &TrustedPeer, args: &ConnectArgs) -> AnyResult<SocketAddr> {
+    browse(Mode::Sync, args)?
+        .into_iter()
+        .find(|f| f.device_id == peer.device_id)
+        .map(|f| f.addr)
+        .ok_or_else(|| format!("{} is not listening (use --addr)", peer.name).into())
+}
+
+fn browse(mode: Mode, args: &ConnectArgs) -> AnyResult<Vec<orgzr_net::Found>> {
+    if args.no_mdns {
+        return Err("--no-mdns needs --addr".into());
+    }
+    Ok(orgzr_net::browse(mode, BROWSE_WAIT)?)
+}
+
+/// Shows the code and asks the user whether the other device shows the same one.
+fn ask(request: &PairingRequest) -> bool {
+    println!("Pairing with {}. Code: {}", request.peer_name, request.code);
+    print!("Same code on the other device? [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut answer);
+    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn date_formats_utc_days() {
+        assert_eq!(super::date(0), "1970-01-01");
+        assert_eq!(super::date(1_700_000_000_000), "2023-11-14");
+        assert_eq!(super::date(1_709_164_800_000), "2024-02-29");
+    }
+}

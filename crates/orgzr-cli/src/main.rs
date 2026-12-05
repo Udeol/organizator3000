@@ -1,7 +1,9 @@
 //! Developer CLI to exercise the orgzr core. Not the end-user interface.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+mod net;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::collections::BTreeMap;
@@ -48,6 +50,14 @@ enum Command {
     /// Sync with another device through snapshot files (spike; network comes next).
     #[command(subcommand)]
     Sync(SyncCommand),
+    /// Show or set this device's name (shown to the devices it pairs with).
+    Name {
+        #[command(subcommand)]
+        command: Option<net::NameCommand>,
+    },
+    /// Trusted devices and pairing over the local network.
+    #[command(subcommand)]
+    Peer(net::PeerCommand),
 }
 
 /// File-based sync. On device A: `sync export -o a.json`. On device B:
@@ -75,6 +85,10 @@ enum SyncCommand {
         #[arg(short, long)]
         strategy: Vec<String>,
     },
+    /// Wait for a paired device and sync with it over the local network.
+    Serve(net::ListenArgs),
+    /// Sync with a paired device that runs `sync serve`.
+    With(net::WithArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -273,7 +287,9 @@ fn run(cli: Cli) -> AnyResult<()> {
         Command::Mealz(command) => mealz(&mut core, command),
         Command::Shop(command) => shop(&mut core, command),
         Command::Task(command) => task(&mut core, command),
-        Command::Sync(command) => sync(&mut core, command),
+        Command::Sync(command) => sync(&mut core, &path, command),
+        Command::Name { command } => net::name(&mut core, command),
+        Command::Peer(command) => net::peer(&mut core, &path, command),
     }
 }
 
@@ -288,7 +304,9 @@ impl Command {
             },
             Command::Shop(c) => !matches!(c, ShopCommand::List),
             Command::Task(c) => !matches!(c, TaskCommand::List),
-            Command::Sync(c) => matches!(c, SyncCommand::Import { .. }),
+            Command::Sync(c) => !matches!(c, SyncCommand::Export { .. }),
+            Command::Name { command } => command.is_some(),
+            Command::Peer(c) => !matches!(c, net::PeerCommand::List),
         }
     }
 }
@@ -443,7 +461,7 @@ fn shop(core: &mut Core, command: ShopCommand) -> AnyResult<()> {
     Ok(())
 }
 
-fn sync(core: &mut Core, command: SyncCommand) -> AnyResult<()> {
+fn sync(core: &mut Core, db: &Path, command: SyncCommand) -> AnyResult<()> {
     match command {
         SyncCommand::Export { output, plugs } => {
             let plugs = plugs.as_deref().map(parse_list).unwrap_or_default();
@@ -499,6 +517,8 @@ fn sync(core: &mut Core, command: SyncCommand) -> AnyResult<()> {
             )?;
             print_report(&report);
         }
+        SyncCommand::Serve(args) => net::sync_serve(core, db, &args)?,
+        SyncCommand::With(args) => net::sync_with(core, db, args)?,
     }
     Ok(())
 }
