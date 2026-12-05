@@ -839,3 +839,47 @@ fn lock_path_appends_suffix() {
         std::path::PathBuf::from("/x/orgzr.db.lock")
     );
 }
+
+#[test]
+fn device_name_is_trimmed_and_validated() {
+    let mut core = Core::open_in_memory().unwrap();
+    assert_eq!(core.device_name().unwrap(), None);
+    core.set_device_name("  Kitchen phone ").unwrap();
+    assert_eq!(
+        core.device_name().unwrap().as_deref(),
+        Some("Kitchen phone")
+    );
+    for bad in ["", "   ", &"x".repeat(64), "a\nb"] {
+        assert!(matches!(
+            core.set_device_name(bad),
+            Err(CoreError::InvalidName(_))
+        ));
+    }
+    assert_eq!(
+        core.device_name().unwrap().as_deref(),
+        Some("Kitchen phone")
+    );
+}
+
+#[test]
+fn trusted_peers_are_replaced_by_device_id_or_key() {
+    let mut core = Core::open_in_memory().unwrap();
+    let id = Id::new();
+    let peer = |device_id, name: &str, key| TrustedPeer {
+        device_id,
+        name: name.to_string(),
+        public_key: [key; 32],
+        paired_at: 1,
+    };
+    core.trust_peer(&peer(id, "Bob", 1)).unwrap();
+    core.trust_peer(&peer(id, "Bobby", 2)).unwrap();
+    assert_eq!(core.trusted_peers().unwrap(), vec![peer(id, "Bobby", 2)]);
+    let other = Id::new();
+    core.trust_peer(&peer(other, "New id", 2)).unwrap();
+    assert_eq!(
+        core.trusted_peers().unwrap(),
+        vec![peer(other, "New id", 2)]
+    );
+    assert!(core.remove_peer(other).unwrap());
+    assert!(!core.remove_peer(other).unwrap());
+}

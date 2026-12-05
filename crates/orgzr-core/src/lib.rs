@@ -36,6 +36,12 @@ CREATE TABLE IF NOT EXISTS _orgzr_meta (
     key   TEXT PRIMARY KEY NOT NULL,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS _orgzr_trusted (
+    device_id  TEXT PRIMARY KEY NOT NULL,
+    name       TEXT NOT NULL,
+    public_key BLOB NOT NULL UNIQUE,
+    paired_at  INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS _orgzr_plugs (
     plug       TEXT PRIMARY KEY NOT NULL,
     major      INTEGER NOT NULL,
@@ -257,26 +263,80 @@ impl Core {
 
     /// Stored device name, if any.
     pub fn device_name(&self) -> Result<Option<String>> {
-        todo!()
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM _orgzr_meta WHERE key = 'device_name'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Trimmed, 1 to 63 bytes, no control characters; else `CoreError::InvalidName`.
-    pub fn set_device_name(&mut self, _name: &str) -> Result<()> {
-        todo!()
+    pub fn set_device_name(&mut self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 63 || name.chars().any(char::is_control) {
+            return Err(CoreError::InvalidName(
+                "1 to 63 bytes, no control characters".to_string(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO _orgzr_meta (key, value) VALUES ('device_name', ?1)",
+            [name],
+        )?;
+        Ok(())
     }
 
     pub fn trusted_peers(&self) -> Result<Vec<TrustedPeer>> {
-        todo!()
+        let mut stmt = self.conn.prepare(
+            "SELECT device_id, name, public_key, paired_at FROM _orgzr_trusted
+             ORDER BY paired_at, device_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let key: Vec<u8> = row.get(2)?;
+            Ok(TrustedPeer {
+                device_id: row.get(0)?,
+                name: row.get(1)?,
+                public_key: key.try_into().map_err(|_| {
+                    orgzr_kit::rusqlite::Error::InvalidColumnType(
+                        2,
+                        "public_key".to_string(),
+                        orgzr_kit::rusqlite::types::Type::Blob,
+                    )
+                })?,
+                paired_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Inserts, or replaces the entry with the same `device_id`.
-    pub fn trust_peer(&mut self, _peer: &TrustedPeer) -> Result<()> {
-        todo!()
+    pub fn trust_peer(&mut self, peer: &TrustedPeer) -> Result<()> {
+        // The key is UNIQUE: a device re-paired under a new id must not leave its old entry.
+        self.conn.execute(
+            "DELETE FROM _orgzr_trusted WHERE public_key = ?1 AND device_id != ?2",
+            (&peer.public_key[..], peer.device_id),
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO _orgzr_trusted (device_id, name, public_key, paired_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            (
+                peer.device_id,
+                &peer.name,
+                &peer.public_key[..],
+                peer.paired_at,
+            ),
+        )?;
+        Ok(())
     }
 
     /// Returns false if the peer was not trusted.
-    pub fn remove_peer(&mut self, _device_id: Id) -> Result<bool> {
-        todo!()
+    pub fn remove_peer(&mut self, device_id: Id) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM _orgzr_trusted WHERE device_id = ?1",
+            [device_id],
+        )? > 0)
     }
 
     /// Meal cards, ideas and plans.
