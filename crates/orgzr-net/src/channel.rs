@@ -322,6 +322,15 @@ mod tests {
     }
 
     #[test]
+    fn both_sides_compute_the_same_six_digit_code() {
+        let (a, b) = pair();
+        assert_eq!(a.code(), b.code());
+        assert_eq!(a.code().len(), 6);
+        assert!(a.code().chars().all(|c| c.is_ascii_digit()));
+        assert_ne!(a.code(), pair().0.code());
+    }
+
+    #[test]
     fn message_of_exactly_the_maximum_size_goes_through() {
         let base = serde_json::to_vec(&hello(String::new())).unwrap().len();
         let msg = hello("x".repeat(MAX_MESSAGE - base));

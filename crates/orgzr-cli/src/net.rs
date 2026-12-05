@@ -284,5 +284,59 @@ mod tests {
         assert_eq!(super::date(951_782_400_000), "2000-02-29");
         assert_eq!(super::date(4_102_444_800_000), "2100-01-01");
         assert_eq!(super::date(-86_400_000), "1969-12-31");
+        assert_eq!(super::date(4_107_456_000_000), "2100-02-28");
+        assert_eq!(super::date(4_107_542_400_000), "2100-03-01");
+        assert_eq!(super::date(4_107_628_800_000), "2100-03-02");
+        assert_eq!(super::date(-2_203_891_200_000), "1900-03-01");
+    }
+
+    fn core_with_peers(peers: &[(&str, &str)]) -> orgzr_core::Core {
+        let mut core = orgzr_core::Core::open_in_memory().unwrap();
+        for (i, (name, id)) in peers.iter().enumerate() {
+            core.trust_peer(&orgzr_core::TrustedPeer {
+                device_id: id.parse().unwrap(),
+                name: name.to_string(),
+                public_key: [i as u8 + 1; 32],
+                paired_at: 1,
+            })
+            .unwrap();
+        }
+        core
+    }
+
+    const BOB: &str = "01990000-0000-7000-8000-00000000abcd";
+    const EVE: &str = "01990000-0000-7000-8000-00000001abcd";
+
+    #[test]
+    fn peers_resolve_by_exact_name_or_id_suffix() {
+        let core = core_with_peers(&[
+            ("Bob", BOB),
+            ("Eve", "01990000-0000-7000-8000-0000000012ef"),
+        ]);
+        let resolve = |s: &str| super::resolve_peer(&core, s).map(|p| p.name);
+        assert_eq!(resolve("Bob").unwrap(), "Bob");
+        assert_eq!(resolve("abcd").unwrap(), "Bob");
+        assert_eq!(resolve("ABCD").unwrap(), "Bob");
+        assert_eq!(
+            resolve("Bo").unwrap_err().to_string(),
+            "no trusted peer matches 'Bo'"
+        );
+        // Too short for an id suffix, and not hex.
+        assert!(resolve("bcd").is_err());
+        assert!(resolve("zzzz").is_err());
+    }
+
+    #[test]
+    fn ambiguous_names_and_suffixes_list_the_matches() {
+        let core = core_with_peers(&[
+            ("Twin", BOB),
+            ("Twin", EVE),
+            ("Other", "01990000-0000-7000-8000-0000000012ef"),
+        ]);
+        for input in ["Twin", "abcd"] {
+            let err = super::resolve_peer(&core, input).unwrap_err().to_string();
+            assert!(err.contains("matches several peers"), "{err}");
+        }
+        assert_eq!(super::resolve_peer(&core, "12ef").unwrap().name, "Other");
     }
 }
