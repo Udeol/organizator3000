@@ -121,19 +121,21 @@ pub fn sync_serve(core: &mut Core, db: &Path, args: &ListenArgs) -> AnyResult<()
 
 pub fn sync_with(core: &mut Core, db: &Path, args: WithArgs) -> AnyResult<()> {
     let peer = resolve_peer(core, &args.peer)?;
+    let plugs = args.plugs.as_deref().map(parse_list).unwrap_or_default();
+    let plugs: Vec<&str> = plugs.iter().map(String::as_str).collect();
+    let known: Vec<String> = core.export(&[])?.plugs.into_iter().map(|p| p.id).collect();
+    if let Some(unknown) = plugs.iter().find(|p| !known.iter().any(|k| k == *p)) {
+        return Err(format!("unknown plug: {unknown}").into());
+    }
+    let all: Vec<String> = known
+        .into_iter()
+        .filter(|k| plugs.is_empty() || plugs.contains(&k.as_str()))
+        .collect();
     let id = Identity::load_or_create(&orgzr_net::key_path(db))?;
     let addr = match args.connect.addr {
         Some(addr) => addr,
         None => find_sync_listener(&peer, &args.connect)?,
     };
-    let plugs = args.plugs.as_deref().map(parse_list).unwrap_or_default();
-    let plugs: Vec<&str> = plugs.iter().map(String::as_str).collect();
-    let all: Vec<String> = core
-        .export(&plugs)?
-        .plugs
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
     let strategies = parse_strategies(&args.strategy, &all, core.device_id(), peer.device_id)?;
     let report = orgzr_net::sync_connect(
         addr,
@@ -184,7 +186,7 @@ fn date(ms: i64) -> String {
 fn resolve_peer(core: &Core, input: &str) -> AnyResult<TrustedPeer> {
     let peers = core.trusted_peers()?;
     let by_name: Vec<&TrustedPeer> = peers.iter().filter(|p| p.name == input).collect();
-    let needle = input.trim().to_lowercase();
+    let needle = input.trim().to_lowercase().replace('-', "");
     let by_id: Vec<&TrustedPeer> = peers
         .iter()
         .filter(|p| {
@@ -214,7 +216,7 @@ fn listen(
     mode: Mode,
 ) -> AnyResult<(TcpListener, Option<Advertisement>)> {
     let listener = TcpListener::bind(args.listen)?;
-    let local = listener.local_addr()?;
+    let local = reachable(listener.local_addr()?);
     println!("Listening on {local}");
     let advert = if args.no_mdns {
         None
@@ -228,6 +230,21 @@ fn listen(
         )?)
     };
     Ok((listener, advert))
+}
+
+/// Replaces a wildcard IPv4 address by the one the OS uses to reach the outside, else loopback.
+// shortcut: IPv6 wildcard is printed as is, when `--listen [::]` matters.
+fn reachable(addr: SocketAddr) -> SocketAddr {
+    if !addr.ip().is_ipv4() || !addr.ip().is_unspecified() {
+        return addr;
+    }
+    // Connecting a UDP socket sends nothing; it only makes the OS pick a source address.
+    let outbound = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("192.0.2.1:9").map(|()| s))
+        .and_then(|s| s.local_addr())
+        .map(|a| a.ip())
+        .unwrap_or_else(|_| std::net::Ipv4Addr::LOCALHOST.into());
+    SocketAddr::new(outbound, addr.port())
 }
 
 fn find_pairing_listener(core: &Core, args: &ConnectArgs) -> AnyResult<SocketAddr> {
@@ -324,6 +341,25 @@ mod tests {
         // Too short for an id suffix, and not hex.
         assert!(resolve("bcd").is_err());
         assert!(resolve("zzzz").is_err());
+    }
+
+    #[test]
+    fn peers_resolve_by_full_hyphenated_id() {
+        let core = core_with_peers(&[("Bob", BOB), ("Eve", EVE)]);
+        assert_eq!(super::resolve_peer(&core, BOB).unwrap().name, "Bob");
+        assert_eq!(super::resolve_peer(&core, EVE).unwrap().name, "Eve");
+    }
+
+    #[test]
+    fn wildcard_listen_address_is_replaced_by_a_usable_one() {
+        let fixed: std::net::SocketAddr = "127.0.0.1:4000".parse().unwrap();
+        assert_eq!(super::reachable(fixed), fixed);
+        let wildcard: std::net::SocketAddr = "0.0.0.0:4000".parse().unwrap();
+        let shown = super::reachable(wildcard);
+        assert!(!shown.ip().is_unspecified());
+        assert_eq!(shown.port(), 4000);
+        let v6: std::net::SocketAddr = "[::]:4000".parse().unwrap();
+        assert_eq!(super::reachable(v6), v6);
     }
 
     #[test]

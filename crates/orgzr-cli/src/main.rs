@@ -47,7 +47,8 @@ enum Command {
     /// Household tasks.
     #[command(subcommand)]
     Task(TaskCommand),
-    /// Sync with another device through snapshot files (spike; network comes next).
+    /// Sync with another device: over the local network (pair once, then `serve` / `with`), or
+    /// through snapshot files.
     #[command(subcommand)]
     Sync(SyncCommand),
     /// Show or set this device's name (shown to the devices it pairs with).
@@ -86,6 +87,10 @@ enum SyncCommand {
         strategy: Vec<String>,
     },
     /// Wait for a paired device and sync with it over the local network.
+    ///
+    /// The calling device chooses the strategies, and they apply here too: `mirror-*` makes
+    /// this device an exact copy of the caller (deletions included) or the reverse. Pair
+    /// only devices you trust with all your data.
     Serve(net::ListenArgs),
     /// Sync with a paired device that runs `sync serve`.
     With(net::WithArgs),

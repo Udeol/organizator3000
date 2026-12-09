@@ -46,7 +46,7 @@ IDs are shown by their last 8 characters; commands accept any unique ending (4+ 
 Add `-v` for diagnostics.
 While the app is open, the CLI runs in read-only debug mode.
 
-Sync two databases through files (the network comes next):
+Sync two databases through files:
 
 ```bash
 orgzr --db a.db sync export -o a.json                       # device A
@@ -56,6 +56,21 @@ orgzr --db a.db sync import b.json                          # device A
 
 Strategies: `merge` (default), `prefer-me`, `prefer-them`, `mirror-me`, `mirror-them`;
 per plug with `-s shopz=mirror-them`.
+
+Sync over the local network (Wi-Fi). Pair once, comparing a 6-digit code, then sync with no input:
+
+```bash
+orgzr name set "Kitchen laptop"       # this device's name (defaults to the hostname)
+orgzr peer listen                     # device A: wait for a pairing (prints the address)
+orgzr peer pair                       # device B: find A (mDNS) or use --addr <ip:port>
+orgzr peer list                       # trusted devices; `peer remove <name or id end>` to forget one
+orgzr sync serve                      # device A: wait for a sync
+orgzr sync with "Kitchen laptop"      # device B: sync (-p plugs, -s strategy as for `sync import`)
+```
+
+Add `--no-mdns` (and `--listen` / `--addr`) where multicast is blocked. The key of each device is
+`<db>.key` next to the database. Strategies chosen by the calling device apply on the serving
+device too, `mirror-*` included: pair only devices you trust.
 
 ### App (spike: shopping list only)
 
