@@ -80,6 +80,13 @@ pub fn lock_path(db: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The device name rule, trimmed: 1 to 63 bytes, no control characters. Also applied to
+/// names received from other devices.
+pub fn valid_device_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty() && name.len() <= 63 && !name.chars().any(char::is_control)).then_some(name)
+}
+
 /// A device paired with this one. Local data, never synced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedPeer {
@@ -275,12 +282,9 @@ impl Core {
 
     /// Trimmed, 1 to 63 bytes, no control characters; else `CoreError::InvalidName`.
     pub fn set_device_name(&mut self, name: &str) -> Result<()> {
-        let name = name.trim();
-        if name.is_empty() || name.len() > 63 || name.chars().any(char::is_control) {
-            return Err(CoreError::InvalidName(
-                "1 to 63 bytes, no control characters".to_string(),
-            ));
-        }
+        let name = valid_device_name(name).ok_or_else(|| {
+            CoreError::InvalidName("1 to 63 bytes, no control characters".to_string())
+        })?;
         self.conn.execute(
             "INSERT OR REPLACE INTO _orgzr_meta (key, value) VALUES ('device_name', ?1)",
             [name],
@@ -313,11 +317,7 @@ impl Core {
 
     /// Inserts, or replaces the entry with the same `device_id`.
     pub fn trust_peer(&mut self, peer: &TrustedPeer) -> Result<()> {
-        // The key is UNIQUE: a device re-paired under a new id must not leave its old entry.
-        self.conn.execute(
-            "DELETE FROM _orgzr_trusted WHERE public_key = ?1 AND device_id != ?2",
-            (&peer.public_key[..], peer.device_id),
-        )?;
+        // One statement: OR REPLACE also drops the row that conflicts on the UNIQUE key.
         self.conn.execute(
             "INSERT OR REPLACE INTO _orgzr_trusted (device_id, name, public_key, paired_at)
              VALUES (?1, ?2, ?3, ?4)",

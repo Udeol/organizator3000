@@ -2,7 +2,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use orgzr_core::Snapshot;
 use orgzr_core::kit::Id;
@@ -85,17 +85,44 @@ fn write_frame(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), NetError> {
     stream.write_all(bytes).map_err(map_io)
 }
 
-fn read_frame(stream: &mut TcpStream) -> Result<Vec<u8>, NetError> {
+/// Reads `buf.len()` bytes before `deadline`, however slowly they trickle in.
+fn read_exact_by(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<(), NetError> {
+    let mut got = 0;
+    while got < buf.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(NetError::Timeout);
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(&mut buf[got..]) {
+            Ok(0) => return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into()),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(map_io(e)),
+        }
+    }
+    Ok(())
+}
+
+/// One whole frame within `timeout`.
+fn read_frame(stream: &mut TcpStream, timeout: Duration) -> Result<Vec<u8>, NetError> {
+    let deadline = Instant::now() + timeout;
     let mut len = [0u8; 2];
-    stream.read_exact(&mut len).map_err(map_io)?;
+    read_exact_by(stream, &mut len, deadline)?;
     let mut buf = vec![0u8; u16::from_be_bytes(len).into()];
-    stream.read_exact(&mut buf).map_err(map_io)?;
+    read_exact_by(stream, &mut buf, deadline)?;
     Ok(buf)
 }
 
 /// An encrypted connection to the other device.
 pub(crate) struct Channel {
     stream: TcpStream,
+    /// Bound for each frame read.
+    timeout: Duration,
     noise: snow::TransportState,
     hash: Vec<u8>,
     pub remote_key: [u8; 32],
@@ -109,7 +136,6 @@ impl Channel {
         initiator: bool,
         io_timeout: Duration,
     ) -> Result<Channel, NetError> {
-        stream.set_read_timeout(Some(io_timeout))?;
         stream.set_write_timeout(Some(io_timeout))?;
         let builder = snow::Builder::new(PATTERN.parse().map_err(hs_err)?)
             .prologue(b"orgzr/1")
@@ -129,7 +155,7 @@ impl Channel {
                 let n = hs.write_message(&[], &mut buf).map_err(hs_err)?;
                 write_frame(&mut stream, &buf[..n])?;
             } else {
-                hs.read_message(&read_frame(&mut stream)?, &mut buf)
+                hs.read_message(&read_frame(&mut stream, io_timeout)?, &mut buf)
                     .map_err(hs_err)?;
             }
         }
@@ -140,6 +166,7 @@ impl Channel {
         let hash = hs.get_handshake_hash().to_vec();
         Ok(Channel {
             stream,
+            timeout: io_timeout,
             noise: hs.into_transport_mode().map_err(hs_err)?,
             hash,
             remote_key,
@@ -152,8 +179,8 @@ impl Channel {
         format!("{:06}", n % 1_000_000)
     }
 
-    pub fn set_read_timeout(&self, timeout: Duration) -> Result<(), NetError> {
-        Ok(self.stream.set_read_timeout(Some(timeout))?)
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
     }
 
     fn send_encrypted(&mut self, plain: &[u8]) -> Result<(), NetError> {
@@ -166,7 +193,7 @@ impl Channel {
     }
 
     fn recv_encrypted(&mut self) -> Result<Vec<u8>, NetError> {
-        let frame = read_frame(&mut self.stream)?;
+        let frame = read_frame(&mut self.stream, self.timeout)?;
         let mut buf = vec![0u8; frame.len()];
         let n = self
             .noise
@@ -247,11 +274,13 @@ impl Channel {
             }
             Msg::Hello {
                 device_id, name, ..
-            } => Ok(Hello {
-                device_id,
-                // The name is shown in a terminal: no control characters.
-                name: name.chars().filter(|c| !c.is_control()).collect(),
-            }),
+            } => match orgzr_core::valid_device_name(&name) {
+                Some(name) => Ok(Hello {
+                    device_id,
+                    name: name.to_string(),
+                }),
+                None => self.fail(Reason::Protocol, NetError::Protocol("invalid name".into())),
+            },
             _ => self.unexpected(),
         }
     }
@@ -336,11 +365,14 @@ mod tests {
         let msg = hello("x".repeat(MAX_MESSAGE - base));
         let (mut a, mut b) = pair();
         let received = thread::scope(|s| {
-            let h = s.spawn(|| b.recv_hello(Mode::Sync));
+            let h = s.spawn(|| b.recv());
             a.send(&msg).unwrap();
             h.join().unwrap()
         });
-        assert_eq!(received.unwrap().name.len(), MAX_MESSAGE - base);
+        match received {
+            Ok(Msg::Hello { name, .. }) => assert_eq!(name.len(), MAX_MESSAGE - base),
+            _ => panic!("expected the hello back"),
+        }
     }
 
     #[test]

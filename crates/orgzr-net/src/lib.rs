@@ -184,7 +184,7 @@ fn finish_pairing(
         peer_id: hello.device_id,
     });
     ch.send_confirm(accepted)?;
-    ch.set_read_timeout(options.confirm_timeout)?;
+    ch.set_timeout(options.confirm_timeout);
     // Always read the answer, even after saying no: closing early could reset the connection
     // before the other side has read ours.
     if !(ch.recv_confirm()? && accepted) {
@@ -215,7 +215,7 @@ pub fn sync_serve(
     let Some(peer) = peer else {
         return ch.fail(Reason::Untrusted, NetError::UntrustedPeer);
     };
-    let name = core.device_name()?.unwrap_or_default();
+    let name = hello_name(core)?;
     ch.send_hello(Mode::Sync, core.device_id(), &name)?;
 
     let remote = recv_peer_snapshot(&mut ch, &peer)?;
@@ -242,7 +242,7 @@ pub fn sync_connect(
     options: &Options,
 ) -> Result<SessionReport, NetError> {
     let mut ch = connect(addr, id, options)?;
-    let name = core.device_name()?.unwrap_or_default();
+    let name = hello_name(core)?;
     ch.send_hello(Mode::Sync, core.device_id(), &name)?;
     let hello = ch.recv_hello(Mode::Sync)?;
     let expected = core
@@ -261,6 +261,11 @@ pub fn sync_connect(
     let acked_seq = remote.ack;
     let merge = ch.or_internal(merge(core, &remote, strategies, acked_seq))?;
     Ok(SessionReport { peer, merge })
+}
+
+/// Our name in a sync hello; the other side refuses an empty one.
+fn hello_name(core: &Core) -> Result<String, CoreError> {
+    Ok(core.device_name()?.unwrap_or_else(|| "unnamed".into()))
 }
 
 fn recv_peer_snapshot(ch: &mut Channel, peer: &TrustedPeer) -> Result<Snapshot, NetError> {
