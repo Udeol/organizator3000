@@ -181,8 +181,7 @@ Trial of 2026-12-30 (iroh 1.7.0, throwaway program, Mac and Android emulator):
   (the public relays throttle);
 - hence snapshots must be compressed: 100 shopping items weigh 58 kB as JSON, 3.7 kB with
   gzip (repetitive test data, real data will compress less);
-- on Android the app must install the JNI context before opening an endpoint
-  (`iroh::dns::install_android_jni_context`);
+- on Android iroh needs a JNI context; `tao` (Tauri) already installs it, the app must not;
 - not tried: a real phone, mobile data, a local network without internet. In the first run,
   two endpoints found no relay within 20 s; it did not happen again, cause unknown.
 
@@ -235,3 +234,5 @@ deterministic results.
 7. `budgetz`: a full budgeting plug that replaces Firefly III for the household, keeping only
    what is useful. Own data model, no Firefly dependency. High priority, right after 0.1;
    its spec is written while 0.1 is being tested.
+   Needs stated so far (2026-12-30): stay open source; a rule engine that is complete and
+   natural to use (Firefly's is neither); a forecast, which Firefly lacks.
