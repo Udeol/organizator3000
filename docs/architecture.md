@@ -7,7 +7,7 @@ Status: agreed on 2026-11-27. Replaces the implicit design of the 2025 prototype
 - A simple, pleasant, minimalist app that reduces mental load for a household.
 - Primary target: mobile, shared between household members.
 - No always-on server: devices sync peer-to-peer.
-- First plugs: meals, shopping, tasks.
+- First plugs: meals, shopping, tasks; then budget.
 
 ## Overview
 
@@ -158,16 +158,33 @@ reorderings need no special care.
 - Known limit: a device whose clock is far ahead wins `merge` conflicts on columns it
   touched. A hybrid logical clock can replace timestamps later.
 
-### Transport and pairing (step 5b, planned)
-- Local network first: devices discover each other automatically (mDNS). Bluetooth
-  would be ideal but needs native plugins per platform (no cross-platform BLE
-  peripheral support in Rust); the transport sits behind a trait so it can come later.
-- Pairing once, without typing: both devices show the same short code derived from a
-  key exchange (Noise protocol); the user confirms on both. Afterwards each device
-  knows the other's public key and syncs without confirmation.
-- Mobile needs permissions: local network on iOS, multicast on Android.
-- Until then, the CLI syncs through files: `sync export`, then `sync import --reply`
-  on the other device, then `sync import` of the reply.
+### Transport and pairing
+Built (step 5b, CLI only): TCP on the local network, Noise XX, mDNS discovery, 6-digit code
+compared on both devices, private key in `<db>.key`. Contract: `docs/specs/sync-network.md`.
+
+Decided on 2026-12-30, not built yet:
+- **Sync works everywhere, not only on the home Wi-Fi.** The transport moves to
+  [iroh](https://github.com/n0-computer/iroh) (MIT/Apache): it dials a device by its public
+  key, connects directly when it can and falls back to a relay. It replaces the TCP, Noise
+  and mDNS layers; the merge engine and the session messages stay.
+- **Still nothing to host**, but no longer nothing in between: third-party servers (n0) help
+  devices find each other and relay what cannot go direct. They see IP addresses, times and
+  sizes, never the content (end-to-end encrypted). Their free relays are meant for
+  development and hobby use, without guarantee; a self-hosted relay can replace them.
+- **Pairing by QR code.** The code carries the public key of the device that shows it and a
+  one-time secret. This replaces the 6-digit code, which an active attacker can grind.
+- Both devices must still be online at the same time.
+
+Trial of 2026-12-30 (iroh 1.7.0, throwaway program, Mac and Android emulator):
+- direct: 400 kB there and back in 0.2 s once connected;
+- relay only: 20 kB there and back in 0.4 to 0.8 s, 100 kB in 4 s, 400 kB not done in 18 s
+  (the public relays throttle);
+- hence snapshots must be compressed: 100 shopping items weigh 58 kB as JSON, 3.7 kB with
+  gzip (repetitive test data, real data will compress less);
+- on Android the app must install the JNI context before opening an endpoint
+  (`iroh::dns::install_android_jni_context`);
+- not tried: a real phone, mobile data, a local network without internet. In the first run,
+  two endpoints found no relay within 20 s; it did not happen again, cause unknown.
 
 ### Sync compatibility follows the plug's semantic version
 Compared per plug, between two devices:
@@ -211,5 +228,10 @@ deterministic results.
 3. (done) Plugs: migrate mealz to SQLite and the new model; minimal shopz and taskz;
    meal plan to shopping list. Exercised through the CLI.
 4. (done) Tauri 2 spike on one screen (shopping list) to validate the mobile UX; GUI/CLI lock.
-5. Peer-to-peer sync: (done) 5a merge engine and file-based CLI sync; 5b local
-   network transport with one-time pairing, then a sync button in the app.
+5. Peer-to-peer sync: (done) 5a merge engine and file-based CLI sync; (done) 5b local
+   network transport with one-time pairing, from the CLI.
+6. Release 0.1, macOS and Android: iroh transport, QR pairing, sync button, shopping list.
+   Done when an item added on either device reaches the other, at home and on mobile data.
+7. `budgetz`: a full budgeting plug that replaces Firefly III for the household, keeping only
+   what is useful. Own data model, no Firefly dependency. High priority, right after 0.1;
+   its spec is written while 0.1 is being tested.
