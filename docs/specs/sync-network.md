@@ -353,6 +353,7 @@ CLI
 - `--no-mdns` and `--addr`/`--listen`: tests and networks where multicast is blocked work without discovery,
   and tests trigger no macOS "Local Network" prompt.
 - Device name defaults to the hostname (CLI side); `name set` overrides it (user decision 2026-12-05).
+  A hostname that peers would refuse (AC-30 rule) is replaced by "unnamed".
 - Acceptance tests live under `crates/*/tests/acceptance_*.rs` (Rust integration-test layout); the gate globs
   use that path instead of `tests/acceptance*`.
 

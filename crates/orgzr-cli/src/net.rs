@@ -76,8 +76,15 @@ pub fn name(core: &mut Core, command: Option<NameCommand>) -> AnyResult<()> {
 fn device_name(core: &Core) -> AnyResult<String> {
     Ok(match core.device_name()? {
         Some(name) => name,
-        None => gethostname::gethostname().to_string_lossy().into_owned(),
+        None => default_name(&gethostname::gethostname().to_string_lossy()),
     })
+}
+
+/// The hostname if peers accept it as a device name, else "unnamed" (as in `orgzr-net` hellos).
+fn default_name(hostname: &str) -> String {
+    orgzr_core::valid_device_name(hostname)
+        .unwrap_or("unnamed")
+        .to_owned()
 }
 
 pub fn peer(core: &mut Core, db: &Path, command: PeerCommand) -> AnyResult<()> {
@@ -291,6 +298,15 @@ fn ask(request: &PairingRequest) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unusable_hostname_becomes_unnamed() {
+        assert_eq!(super::default_name(" my-mac.local "), "my-mac.local");
+        assert_eq!(super::default_name(&"a".repeat(63)), "a".repeat(63));
+        for unusable in ["", "  ", "a\nb", &"a".repeat(64)] {
+            assert_eq!(super::default_name(unusable), "unnamed");
+        }
+    }
+
     #[test]
     fn date_formats_utc_days() {
         assert_eq!(super::date(0), "1970-01-01");
