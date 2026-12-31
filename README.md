@@ -62,7 +62,7 @@ with no input:
 
 ```bash
 orgzr name set "Kitchen laptop"       # this device's name (defaults to the hostname)
-orgzr peer invite                     # device A: prints an invite and waits for one pairing
+orgzr peer invite                     # device A: prints an invite and waits for one pairing (--ttl <s>)
 orgzr peer join <invite>              # device B: pairs with A (the invite works once, 5 minutes)
 orgzr peer list                       # trusted devices; `peer remove <name or id end>` to forget one
 orgzr sync serve                      # device A: serves one sync, then exits

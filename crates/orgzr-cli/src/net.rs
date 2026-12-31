@@ -4,11 +4,13 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
+use orgzr_core::kit::now_ms;
 use orgzr_core::{Core, TrustedPeer};
 use orgzr_net::{Event, Identity, Invite, Node, Options, Reach};
-use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use crate::{AnyResult, parse_list, parse_strategies, print_report};
 
@@ -25,7 +27,13 @@ pub enum PeerCommand {
     /// Stop trusting a peer (exact name, or the end of its device id).
     Remove { peer: String },
     /// Show an invite and wait for one device to join it (`peer join`).
-    Invite(ReachArgs),
+    Invite {
+        /// How long the invite is valid, in seconds (300 if omitted).
+        #[arg(long, value_name = "SECONDS")]
+        ttl: Option<u32>,
+        #[command(flatten)]
+        reach: ReachArgs,
+    },
     /// Pair with the device that shows this invite.
     Join {
         invite: String,
@@ -97,27 +105,44 @@ pub fn peer(mut core: Core, db: &Path, command: PeerCommand) -> AnyResult<()> {
             println!("Removed {}.", peer.name);
             Ok(())
         }
-        PeerCommand::Invite(args) => invite(core, db, args.reach()),
+        PeerCommand::Invite { ttl, reach } => invite(core, db, ttl, reach.reach()),
         PeerCommand::Join { invite, reach } => join(core, db, &invite, reach.reach()),
     }
 }
 
-fn invite(mut core: Core, db: &Path, reach: Reach) -> AnyResult<()> {
+fn invite(mut core: Core, db: &Path, ttl: Option<u32>, reach: Reach) -> AnyResult<()> {
     keep_default_name(&mut core)?;
+    let mut options = Options::default();
+    if let Some(seconds) = ttl {
+        options.invite_ttl = Duration::from_secs(seconds.into());
+    }
+    let ttl = options.invite_ttl;
     on_network(async {
-        let node = start(core, db, reach).await?;
-        println!("{}", node.invite().await?);
-        serve_until(&node, |event| matches!(event, Event::Paired(_))).await;
-        node.close().await;
-        Ok(())
+        let node = start(core, db, reach, options).await?;
+        let invite = node.invite().await?;
+        println!("{invite}");
+        let expiry = expiry(ttl, invite.expires_at());
+        if serve_until(&node, |event| matches!(event, Event::Paired(_)), expiry).await {
+            Ok(())
+        } else {
+            Err("the invite has expired".into())
+        }
     })
+}
+
+/// Returns once either clock says the invite is over, as the node decides it.
+async fn expiry(ttl: Duration, expires_at: i64) {
+    let start = Instant::now();
+    while start.elapsed() < ttl && now_ms() < expires_at {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 fn join(mut core: Core, db: &Path, invite: &str, reach: Reach) -> AnyResult<()> {
     let invite: Invite = invite.parse()?;
     keep_default_name(&mut core)?;
     on_network(async {
-        let node = start(core, db, reach).await?;
+        let node = start(core, db, reach, Options::default()).await?;
         let joined = node.join(&invite).await;
         node.close().await;
         println!("Paired with {}.", joined?.name);
@@ -127,14 +152,14 @@ fn join(mut core: Core, db: &Path, invite: &str, reach: Reach) -> AnyResult<()> 
 
 pub fn sync_serve(core: Core, db: &Path, args: ReachArgs) -> AnyResult<()> {
     on_network(async {
-        let node = start(core, db, args.reach()).await?;
+        let node = start(core, db, args.reach(), Options::default()).await?;
         if args.loopback {
             for address in node.addr().ip_addrs() {
                 println!("Listening on {address}");
             }
         }
-        serve_until(&node, |event| matches!(event, Event::Synced(_))).await;
-        node.close().await;
+        let synced = |event: &Event| matches!(event, Event::Synced(_));
+        serve_until(&node, synced, std::future::pending::<()>()).await;
         Ok(())
     })
 }
@@ -157,7 +182,7 @@ pub fn sync_with(core: Core, db: &Path, args: WithArgs) -> AnyResult<()> {
     }
     .reach();
     on_network(async {
-        let node = start(core, db, reach).await?;
+        let node = start(core, db, reach, Options::default()).await?;
         let report = node
             .sync_with(peer.device_id, args.loopback, &plugs, strategies)
             .await;
@@ -172,29 +197,45 @@ fn on_network(command: impl Future<Output = AnyResult<()>>) -> AnyResult<()> {
     tokio::runtime::Runtime::new()?.block_on(command)
 }
 
-async fn start(core: Core, db: &Path, reach: Reach) -> AnyResult<Node> {
+async fn start(core: Core, db: &Path, reach: Reach, options: Options) -> AnyResult<Node> {
     let id = Identity::load_or_create(&orgzr_net::key_path(db))?;
     let core = Arc::new(Mutex::new(core));
-    Ok(Node::start(core, &id, reach, Options::default()).await?)
+    Ok(Node::start(core, &id, reach, options).await?)
 }
 
-/// Serves and prints what happens, until an event ends the command.
-async fn serve_until(node: &Node, ends: fn(&Event) -> bool) {
+/// Serves and prints what happens until an event ends the command or `give_up` returns, then
+/// closes the node. True if such an event happened.
+async fn serve_until(node: &Node, ends: fn(&Event) -> bool, give_up: impl Future) -> bool {
     let (sender, mut events) = unbounded_channel();
     let serving = node.serve(move |event| {
         let _ = sender.send(event);
     });
     let printing = async {
-        while let Some(event) = events.recv().await {
-            print_event(&event);
-            if ends(&event) {
-                break;
-            }
-        }
+        let ended = tokio::select! {
+            () = print_until(&mut events, ends) => true,
+            _ = give_up => false,
+        };
+        // Still serving: a session that is answering finishes.
+        node.close().await;
+        // A pairing may have been stored while giving up.
+        ended
+            || std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+                print_event(&event);
+                ends(&event)
+            })
     };
     tokio::select! {
-        () = serving => {}
-        () = printing => {}
+        () = serving => false,
+        ended = printing => ended,
+    }
+}
+
+async fn print_until(events: &mut UnboundedReceiver<Event>, ends: fn(&Event) -> bool) {
+    while let Some(event) = events.recv().await {
+        print_event(&event);
+        if ends(&event) {
+            break;
+        }
     }
 }
 
