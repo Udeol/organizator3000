@@ -88,11 +88,15 @@ Needs `cargo install tauri-cli --locked`; Android also needs `JAVA_HOME`, `ANDRO
 ```bash
 cd crates/orgzr-app
 cargo tauri build --debug --no-bundle  # desktop binary, same database as the CLI
-cargo tauri android init               # once: generates gen/android
 cargo tauri android build --debug --target aarch64 --apk
 adb install -r gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
 node --test tests/*.mjs                # screen logic (ui/logic.js)
 ```
+
+`scripts/release.sh` runs every test, then writes `dist/orgzr-<version>.dmg` (Apple silicon) and
+`dist/orgzr-<version>.apk` (arm64). Neither is signed with a paid certificate: on another Mac, the first
+launch is refused until it is allowed in System Settings, Privacy & Security.
+To try a release on real devices: `docs/test-release-0.1.md`.
 
 Type `milk:2` to add an item with a quantity; tap an item to check it. The dot at the top syncs:
 hollow until every paired device is reached, full once up to date.
