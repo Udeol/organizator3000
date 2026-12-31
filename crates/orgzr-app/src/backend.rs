@@ -8,8 +8,8 @@ use orgzr_core::kit::Id;
 use orgzr_core::shopz::{Item, NewItem, ShopzError, Source};
 use orgzr_core::{Core, CoreError, MergeReport, Strategy, TrustedPeer, valid_device_name};
 use orgzr_net::{Event, Identity, Invite, Node, Options, Reach, SharedCore, key_path};
-use qrcode::QrCode;
 use qrcode::render::svg;
+use qrcode::{EcLevel, QrCode};
 use serde::Serialize;
 use tokio::task::JoinHandle;
 
@@ -211,7 +211,8 @@ impl Backend {
     pub async fn invite_start(&self) -> Result<InviteView, AppError> {
         let invite = self.node()?.invite().await?;
         let text = invite.to_string();
-        let code = QrCode::new(&text).map_err(|e| {
+        // Read from a screen, nothing hides part of it: the lowest correction, for bigger dots.
+        let code = QrCode::with_error_correction_level(&text, EcLevel::L).map_err(|e| {
             eprintln!("orgzr: {e}");
             AppError::new("io")
         })?;

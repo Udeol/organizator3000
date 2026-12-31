@@ -180,6 +180,7 @@ function render(state) {
   if (drawn.screen !== state.screen) {
     drawn.screen = state.screen;
     arrive(state.screen);
+    if (android) followBack(state.screen);
   }
   drawList(state);
   drawDevices(state);
@@ -230,29 +231,27 @@ async function copyLink() {
   }
 }
 
-// Listening takes the button over from the system, so leaving the app is ours too.
 async function goBack() {
   if ($("confirm").open) $("confirm").close();
-  else if (!(await app.back())) await tauriApp.exit(0);
+  else await app.back();
 }
 
-// The Android keyboard shrinks only the visual viewport: the page follows it, or the add
-// field ends up underneath.
-function followKeyboard() {
-  const view = window.visualViewport;
-  const fit = () => {
-    document.body.style.height = `${view.height}px`;
-    document.body.style.transform = `translateY(${view.offsetTop}px)`;
-  };
-  view.addEventListener("resize", fit);
-  view.addEventListener("scroll", fit);
+// Listening takes the back button over from the system, which must keep it on the list:
+// there it leaves the app.
+let backTurn = Promise.resolve();
+let backListener;
+function followBack(screen) {
+  backTurn = backTurn.then(async () => {
+    if (screen !== "list") {
+      backListener ??= await tauriApp.onBackButtonPress(goBack);
+    } else if (backListener) {
+      await backListener.unregister();
+      backListener = undefined;
+    }
+  });
 }
 
 const android = /Android/.test(navigator.userAgent);
-if (android) {
-  document.body.classList.add("android");
-  followKeyboard();
-}
 translatePage();
 
 for (const button of document.querySelectorAll("[data-open]")) {
@@ -270,6 +269,4 @@ onSubmit("paste", () => app.join($("invite-text").value));
 
 app.onChange(render);
 render(app.state);
-// Absent from the stand-in used to look at the screens in a browser.
-if (android) await tauriApp?.onBackButtonPress(goBack);
 await app.start();

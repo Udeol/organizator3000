@@ -1,6 +1,7 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <!-- Base application theme. -->
-    <style name="Theme.orgzr_app" parent="Theme.Material3.DayNight.NoActionBar">
-        <!-- Customize your theme here. -->
+    <style name="Theme.orgzr_app" parent="Theme.Material3.Dark.NoActionBar">
+        <!-- Background of ui/style.css: no white flash before the page is drawn. -->
+        <item name="android:windowBackground">@color/background</item>
     </style>
 </resources>

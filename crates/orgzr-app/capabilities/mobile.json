@@ -1,11 +1,10 @@
 {
   "$schema": "../gen/schemas/mobile-schema.json",
   "identifier": "mobile",
-  "description": "Camera scanning of the pairing QR code, leaving the app with the back button",
+  "description": "Camera scanning of the pairing QR code",
   "windows": ["main"],
   "platforms": ["android", "iOS"],
   "permissions": [
-    "core:app:allow-exit",
     "barcode-scanner:allow-scan",
     "barcode-scanner:allow-cancel",
     "barcode-scanner:allow-request-permissions"
