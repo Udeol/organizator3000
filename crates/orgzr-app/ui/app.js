@@ -1,7 +1,7 @@
 // Draws the state of logic.js and forwards what the user does. No rule of the app lives here.
 import { createApp, pickLanguage, translate } from "./logic.js";
 
-const { core, event, barcodeScanner: scanner } = window.__TAURI__;
+const { core, event, app: tauriApp, barcodeScanner: scanner } = window.__TAURI__;
 const language = pickLanguage(navigator.language);
 const texts = await (await fetch(`i18n/${language}.json`)).json();
 const t = (key, params) => translate(texts, key, params);
@@ -230,7 +230,29 @@ async function copyLink() {
   }
 }
 
-if (/Android/.test(navigator.userAgent)) document.body.classList.add("android");
+// Listening takes the button over from the system, so leaving the app is ours too.
+async function goBack() {
+  if ($("confirm").open) $("confirm").close();
+  else if (!(await app.back())) await tauriApp.exit(0);
+}
+
+// The Android keyboard shrinks only the visual viewport: the page follows it, or the add
+// field ends up underneath.
+function followKeyboard() {
+  const view = window.visualViewport;
+  const fit = () => {
+    document.body.style.height = `${view.height}px`;
+    document.body.style.transform = `translateY(${view.offsetTop}px)`;
+  };
+  view.addEventListener("resize", fit);
+  view.addEventListener("scroll", fit);
+}
+
+const android = /Android/.test(navigator.userAgent);
+if (android) {
+  document.body.classList.add("android");
+  followKeyboard();
+}
 translatePage();
 
 for (const button of document.querySelectorAll("[data-open]")) {
@@ -248,4 +270,6 @@ onSubmit("paste", () => app.join($("invite-text").value));
 
 app.onChange(render);
 render(app.state);
+// Absent from the stand-in used to look at the screens in a browser.
+if (android) await tauriApp?.onBackButtonPress(goBack);
 await app.start();
