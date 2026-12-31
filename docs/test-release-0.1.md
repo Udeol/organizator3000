@@ -1,6 +1,8 @@
 # Testing release 0.1 on real devices
 
 Untested so far: anything below. The automatic tests cover the rest, on one machine without internet.
+Tried on an Android emulator only: installing over an older version, the keyboard, the back button, refusing the
+camera, and pairing then syncing with the `orgzr` command running in the same emulator.
 
 Ids refer to `docs/specs/release-0.1.md`.
 
