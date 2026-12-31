@@ -43,7 +43,7 @@ then press one button to sync. This is the first version used for real by the ho
 
 ## Lots
 
-1. Transport: `orgzr-net` and the CLI (AC-1 to AC-25).
+1. Transport: `orgzr-net` and the CLI (AC-1 to AC-25, AC-40 to AC-46).
 2. App: screens and commands (AC-26 to AC-35, AC-37 to AC-39). Starts once `docs/design.md` is approved.
 3. Builds and test on the real devices (AC-36, OT-1 to OT-6).
 
@@ -67,9 +67,9 @@ pub enum Reach {
 
 pub struct Options {
     pub connect_timeout: Duration, // default 15 s
-    /// For the whole first message of a connection.
+    /// For the connection and the first 4 bytes; for a stranger, for its whole first message.
     pub hello_timeout: Duration,   // default 10 s
-    /// Longest silence allowed afterwards.
+    /// Longest silence allowed afterwards, snapshots of a trusted peer included.
     pub idle_timeout: Duration,    // default 30 s
     pub invite_ttl: Duration,      // default 5 min
 }
@@ -89,7 +89,11 @@ impl Node {
     pub async fn sync_with(&self, peer: Id, addr: Option<SocketAddr>, plugs: &[&str],
                            strategies: BTreeMap<String, Strategy>) -> Result<SessionReport, NetError>;
     /// Accepts connections until the future is dropped; one task per connection. Never returns by itself.
+    /// `Paired` and `Synced` are sent as soon as the change is stored, whatever becomes of the answer.
     pub async fn serve(&self, on_event: impl Fn(Event) + Send + Sync + 'static);
+    /// Lets the sessions that are answering finish, at most `idle_timeout`, then closes. For the CLI, which exits
+    /// once served. `serve` must still be running.
+    pub async fn close(&self);
 }
 
 pub enum Event { Paired(TrustedPeer), Synced(SessionReport), Failed(NetError) }
@@ -105,6 +109,14 @@ endpoint id. `SessionReport { peer, merge }` stays.
 A device without a stored name sends `unnamed`, as in 5b. With `Loopback`, both sides of a pairing remember the
 address of the other. Another key than the dialled one at an address is `Unreachable`. Every refusal by the
 serving side, pairing or sync, is also a `Failed` event there.
+
+An invite expires after `invite_ttl` of either clock: the system one or the monotonic one, which stops while the
+device sleeps. The core is not locked while packing or unpacking a message, except the answer of the serving side,
+packed before the merge so that a failure leaves the database unchanged.
+
+Limits against a hostile caller: one bidirectional stream per connection, no unidirectional one, a receive window
+of 1.25 MB per connection, 16 connections served at once, the next ones refused. Send window of 256 kB, so that
+`idle_timeout` measures real progress on a slow link.
 
 `NetError` keeps `Io`, `Timeout`, `KeyFile`, `UntrustedPeer`, `MessageTooLarge`, `Protocol`, `Remote`, `Core`.
 It gains `Unreachable` (no connection within `connect_timeout`), `InvalidInvite` (text that is not an invite),
@@ -124,7 +136,8 @@ the OS. The expiry is checked by the inviting device, so it is not in the text.
 2. The calling side opens one bidirectional stream. One request, one answer, then the caller closes.
 3. A message is a 4-byte big-endian length, then that many bytes: the gzip of a JSON object. A first message
    above 64 KiB from a key that is not a trusted peer, a length above 64 MiB, or more than 64 MiB once
-   decompressed is refused with `MessageTooLarge`. The 64 KiB limit also holds for both sizes. Decompression
+   decompressed is refused with `MessageTooLarge`. The 64 KiB limit also holds for both sizes; the
+   stranger is answered `untrusted`, as it may be a device that was removed (EC-4). Decompression
    stops at the limit.
 4. Messages (`type` field, snake_case):
    - request `{"type":"pair","secret":"<hex>","device_id":"<uuid>","name":"<name>"}`,
@@ -136,16 +149,19 @@ the OS. The expiry is checked by the inviting device, so it is not in the text.
 5. Pairing: the caller dials the key in the invite, so it knows whom it talks to before it sends the secret.
    The inviter compares the secret in constant time, consumes the invite, stores the caller with the key proven
    by TLS, then answers. The caller stores the inviter on `paired`. A wrong secret does not consume the invite.
-6. Sync: the caller dials the stored key of the peer and sends its snapshot. The serving side accepts it only
+   A `device_id` equal to this device's own (a copied database) is refused with `protocol` by both sides, and does
+   not consume the invite.
+6. A snapshot whose `format` is not this version's is refused with `protocol` by both sides, before any merge.
+7. Sync: the caller dials the stored key of the peer and sends its snapshot. The serving side accepts it only
    if the caller's proven key and `device_id` match one trusted peer, and if the snapshot's `device_id` is that
    peer's. It then exports the same plugs with `ack` and `strategies` set as in 5b, answers, and merges. The
    caller merges the answer.
-7. The side that sends last waits for the other to close, at most `idle_timeout`.
+8. The side that sends last waits for the other to close, at most `idle_timeout`.
 
 ### IF-4: CLI
 
 ```
-orgzr peer invite [--loopback]                      # prints the invite text, waits for one pairing
+orgzr peer invite [--ttl <seconds>] [--loopback]    # prints the invite text, waits for one pairing
 orgzr peer join <invite> [--loopback]
 orgzr sync serve [--loopback]                       # serves one sync, then exits
 orgzr sync with <peer> [--loopback <ip:port>] [-p plugs] [-s strategy]...
@@ -153,7 +169,8 @@ orgzr sync with <peer> [--loopback <ip:port>] [-p plugs] [-s strategy]...
 
 `peer listen`, `peer pair`, `--listen`, `--addr` and `--no-mdns` are removed. With `--loopback`, `sync serve`
 prints `Listening on <ip:port>`. `Paired with <name>.` and `Synced with <name>.` stay as they are. All four are
-write commands. `peer join` with a text that is not an invite prints `Error: not an orgzr invite`. A failed
+write commands. `peer join` with a text that is not an invite prints `Error: not an orgzr invite`. `peer invite`
+exits 1 with `Error: the invite has expired` once it has (default 300 s). A failed
 connection from a stranger is printed on stderr and the command keeps waiting.
 
 ### IF-5: App screens
@@ -277,13 +294,14 @@ Sync (`crates/orgzr-net/tests/acceptance_sync.rs`)
   both converge and each side reports the rows it received.
 - AC-10: when they sync again with no edit, then both reports show no change.
 - AC-11: given a device A does not trust, when it calls `sync_with` on A, then it fails with `UntrustedPeer`
-  and A's database is unchanged. Same result with a copy of B's database and another key.
+  and A's database is unchanged. Same result with a copy of B's database and another
+  key, and with 200 shopping items on the caller's side.
 - AC-12: given a trusted caller whose snapshot carries another `device_id`, then A answers `protocol` and its
   database is unchanged.
 - AC-13: given 2000 tasks with 1 kB notes on one side, when they sync, then both converge.
 - AC-14: given an announced length above 64 MiB, or a gzip body that expands above 64 MiB, then A refuses with
   `MessageTooLarge` (`Failed` event on A, `too_large` for the caller) and its database is unchanged. Given an
-  untrusted caller, the limit is 64 KiB.
+  untrusted caller, the limit is 64 KiB: same event on A, but the caller fails with `UntrustedPeer`.
 - AC-15: given a `hello_timeout` of 200 ms and a caller that sends nothing, or one byte every 150 ms, then A
   reports `Failed(Timeout)` within 2 s. Meanwhile B can sync with A.
 - AC-16: given an `idle_timeout` of 200 ms and a serving side that stops after receiving the request, then
@@ -298,6 +316,19 @@ Sync (`crates/orgzr-net/tests/acceptance_sync.rs`)
 - AC-20: given a task title edited on both sides, when the caller syncs with `Prefer(<caller id>)`, then both
   hold the caller's title, even when the other edit is more recent.
 
+- AC-40: given an open invite, when a caller with the right secret gives A's own `device_id`, then it is refused
+  with `Protocol`, A stores nothing, and the invite is still usable. Same for a joiner answered its own id.
+- AC-41: given a `hello_timeout` of 300 ms, when a trusted caller sends a valid request in pieces over 1 s, then it
+  is served.
+- AC-42: given a link of 400 kB/s and an `idle_timeout` of 1.5 s, when two devices sync 2 MB of incompressible
+  notes, in either direction, then both converge.
+- AC-43: when a caller sends a valid pair request, or a valid sync request, and refuses the answer, then A still
+  gets `Paired`, or `Synced`. When it stays connected without closing, A gets it within 1 s.
+- AC-44: given a connected stranger, when it opens a second stream, or a unidirectional one, then it does not get
+  it.
+- AC-45: given a trusted peer whose snapshot has `format` 2, as caller or as serving side, then the other fails
+  with `Protocol` and its database is unchanged.
+
 CLI (`crates/orgzr-cli/tests/acceptance_cli.rs`)
 - AC-21: when `peer invite --loopback` runs and `peer join <printed text> --loopback` runs on another database,
   then both exit 0 with `Paired with <name>.` and `peer list` shows the other on each.
@@ -309,6 +340,9 @@ CLI (`crates/orgzr-cli/tests/acceptance_cli.rs`)
   runs, then it exits 1 with `this command writes; close the app first`.
 - AC-25: when `sync with <peer> -p nosuchplug` runs, then it exits 1 with `unknown plug: nosuchplug` without
   connecting.
+
+- AC-46: when `peer invite --ttl 1 --loopback` runs and nobody joins, then it exits 1 with
+  `Error: the invite has expired` within 5 s.
 
 App (`crates/orgzr-app/tests/acceptance_ui.test.mjs`, run with `node --test`, no npm dependency, with a fake
 `invoke`; `crates/orgzr-app/tests/acceptance_backend.rs`, with `Reach::Loopback`)
