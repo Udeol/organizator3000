@@ -24,6 +24,7 @@ test("an invite that arrives after its screen was left is cancelled", async () =
   let ready;
   const { app, sent } = launch({ invite_start: () => new Promise((resolve) => (ready = resolve)) });
   const opening = app.open("invite");
+  await new Promise(setImmediate);
   await app.open("devices");
   assert.equal(sent.includes("invite_cancel"), false);
   ready({ text: "orgzr1:x" });

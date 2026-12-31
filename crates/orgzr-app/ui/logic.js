@@ -24,12 +24,23 @@ function syncLines(statuses) {
     .map(({ name, status }) => ({
       key: STATUS_LINES[status]?.key ?? `error.${status}`,
       params: { name },
-    }));
+    }))
+    // The version line names no device: it is said once.
+    .filter(({ key }, i, all) => key !== "sync.version" || all.findIndex((l) => l.key === key) === i);
   const upToDate = statuses.filter(({ status }) => status === "ok").map(({ name }) => name);
   if (upToDate.length) {
     lines.push({ key: "sync.up_to_date", params: { names: upToDate.join(", ") } });
   }
   return lines;
+}
+
+// Where `back` leads; the list has no parent.
+const PARENTS = { devices: "list", invite: "devices", join: "devices" };
+
+/** Runs tasks one at a time, each once the one before has settled. */
+function serial() {
+  let last = Promise.resolve();
+  return (task) => (last = last.then(task, task));
 }
 
 // "milk:2" is the item "milk" in quantity "2", as in the CLI.
@@ -55,6 +66,10 @@ export function createApp({ invoke, listen, confirm }) {
   let edits = 0;
   let invites = 0;
   let running = Promise.resolve();
+  // Each list command answers with the whole list: in order, no older answer comes last.
+  const listTurn = serial();
+  // One invite at a time on the node: the previous one is cancelled before the next is made.
+  const inviteTurn = serial();
 
   function set(patch) {
     Object.assign(state, patch);
@@ -65,10 +80,14 @@ export function createApp({ invoke, listen, confirm }) {
 
   /** The answer of a command, or `undefined` once its error is shown. */
   async function call(command, args) {
+    const listed = command.startsWith("shop_");
+    const send = () => invoke(command, args);
     try {
-      return await invoke(command, args);
+      return await (listed ? listTurn(send) : send());
     } catch (error) {
       say(errorLine(error));
+      // The item is gone (removed by a sync): show what is there now.
+      if (listed && error?.code === "invalid_id") await loadItems();
       return undefined;
     }
   }
@@ -94,7 +113,10 @@ export function createApp({ invoke, listen, confirm }) {
     return Boolean(items);
   }
 
-  async function runSync(kept) {
+  // A pairing announced during a sync stays above its result.
+  const pairings = () => state.messages.filter((line) => line.key === "pair.done");
+
+  async function runSync() {
     const before = edits;
     try {
       const statuses = await invoke("sync_now");
@@ -102,16 +124,16 @@ export function createApp({ invoke, listen, confirm }) {
       set({
         syncing: false,
         synced: reached && edits === before,
-        messages: [...kept, ...syncLines(statuses)],
+        messages: [...pairings(), ...syncLines(statuses)],
       });
     } catch (error) {
-      set({ syncing: false, synced: false, messages: [...kept, errorLine(error)] });
+      set({ syncing: false, synced: false, messages: [...pairings(), errorLine(error)] });
     }
   }
 
-  function sync(kept) {
-    set({ syncing: true, messages: kept });
-    running = runSync(kept);
+  function sync(messages) {
+    set({ syncing: true, messages });
+    running = runSync();
     return running;
   }
 
@@ -121,15 +143,18 @@ export function createApp({ invoke, listen, confirm }) {
     if (code) say({ key: "sync.off", params: {} }, errorLine({ code }));
   }
 
+  const cancelInvite = () => call("invite_cancel");
+
   async function showInvite() {
     const mine = ++invites;
-    const invite = await call("invite_start");
-    if (state.screen !== "invite") {
+    const wanted = () => state.screen === "invite" && mine === invites;
+    await inviteTurn(async () => {
+      if (!wanted()) return;
+      const invite = await call("invite_start");
+      if (wanted()) set(invite ? { invite } : { screen: "devices" });
       // Left while it was being made: it must not stay open.
-      if (invite) await call("invite_cancel");
-    } else if (mine === invites) {
-      set(invite ? { invite } : { screen: "devices" });
-    }
+      else if (invite) await cancelInvite();
+    });
   }
 
   const arrivals = { devices: showDevices, invite: showInvite };
@@ -137,15 +162,21 @@ export function createApp({ invoke, listen, confirm }) {
   async function open(screen) {
     const leftOpen = screen !== "invite" && state.invite;
     set({ screen, invite: null, messages: [] });
-    if (leftOpen) await call("invite_cancel");
+    if (leftOpen) await inviteTurn(cancelInvite);
     await arrivals[screen]?.();
   }
 
   const pairedLine = (name) => ({ key: "pair.done", params: { name } });
 
+  // The new device has nothing of ours yet: a sync running now does not make the dot full.
+  function paired(name, patch) {
+    edits += 1;
+    set({ ...patch, synced: false, messages: [pairedLine(name)] });
+  }
+
   // The invite is used up: there is nothing left to cancel.
   async function onPaired({ payload }) {
-    set({ screen: "list", invite: null, synced: false, messages: [pairedLine(payload.name)] });
+    paired(payload.name, { screen: "list", invite: null });
     await loadPeers();
   }
 
@@ -160,6 +191,12 @@ export function createApp({ invoke, listen, confirm }) {
       await Promise.all([loadItems(), loadPeers(), loadDevice()]);
     },
     open,
+    /** To the parent screen; false on the list, which has none. */
+    async back() {
+      const parent = PARENTS[state.screen];
+      if (parent) await open(parent);
+      return Boolean(parent);
+    },
     /** A line that comes from the window itself: clipboard, camera. */
     notice(key) {
       say({ key, params: {} });
@@ -215,11 +252,11 @@ export function createApp({ invoke, listen, confirm }) {
       const peer = await call("join", { text });
       set({ joining: false });
       if (!peer) return;
-      const paired = pairedLine(peer.name);
-      set({ screen: "list", synced: false, messages: [paired] });
+      // A screen chosen while joining stays.
+      paired(peer.name, state.screen === "join" ? { screen: "list" } : {});
       await loadPeers();
       await running;
-      await sync([paired]);
+      await sync([pairedLine(peer.name)]);
     },
   };
 }
