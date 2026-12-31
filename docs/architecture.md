@@ -159,21 +159,22 @@ reorderings need no special care.
   touched. A hybrid logical clock can replace timestamps later.
 
 ### Transport and pairing
-Built (step 5b, CLI only): TCP on the local network, Noise XX, mDNS discovery, 6-digit code
-compared on both devices, private key in `<db>.key`. Contract: `docs/specs/sync-network.md`.
+Built (release 0.1, `orgzr-net`, used by the CLI; the app comes next). Contract:
+`docs/specs/release-0.1.md`.
 
-Decided on 2026-12-30, not built yet:
-- **Sync works everywhere, not only on the home Wi-Fi.** The transport moves to
+- **Sync works everywhere, not only on the home Wi-Fi.** The transport is
   [iroh](https://github.com/n0-computer/iroh) (MIT/Apache): it dials a device by its public
-  key, connects directly when it can and falls back to a relay. It replaces the TCP, Noise
-  and mDNS layers; the merge engine and the session messages stay.
-- **Still nothing to host**, but no longer nothing in between: third-party servers (n0) help
-  devices find each other and relay what cannot go direct. They see IP addresses, times and
-  sizes, never the content (end-to-end encrypted). Their free relays are meant for
-  development and hobby use, without guarantee; a self-hosted relay can replace them.
-- **Pairing by QR code.** The code carries the public key of the device that shows it and a
-  one-time secret. This replaces the 6-digit code, which an active attacker can grind.
-- Both devices must still be online at the same time.
+  key, connects directly when it can and falls back to a relay. The key of a device is in
+  `<db>.key`.
+- **Nothing to host**, but not nothing in between: third-party servers (n0) help devices find
+  each other and relay what cannot go direct. They see IP addresses, times and sizes, never the
+  content (end-to-end encrypted). Their free relays are meant for development and hobby use,
+  without guarantee; a self-hosted relay can replace them.
+- **Pairing by invite** (QR code or text). It carries the address and public key of the device
+  that shows it, and a one-time secret that expires.
+- **One request, one answer** per connection, gzipped JSON, with size limits and timeouts. An
+  unknown key can send at most 64 KiB.
+- Both devices must be online at the same time.
 
 Trial of 2026-12-30 (iroh 1.7.0, throwaway program, Mac and Android emulator):
 - direct: 400 kB there and back in 0.2 s once connected;
@@ -228,7 +229,7 @@ deterministic results.
    meal plan to shopping list. Exercised through the CLI.
 4. (done) Tauri 2 spike on one screen (shopping list) to validate the mobile UX; GUI/CLI lock.
 5. Peer-to-peer sync: (done) 5a merge engine and file-based CLI sync; (done) 5b local
-   network transport with one-time pairing, from the CLI.
+   network transport with one-time pairing, from the CLI (replaced in release 0.1).
 6. Release 0.1, macOS and Android: iroh transport, QR pairing, sync button, shopping list.
    Done when an item added on either device reaches the other, at home and on mobile data.
 7. `budgetz`: a full budgeting plug that replaces Firefly III for the household, keeping only

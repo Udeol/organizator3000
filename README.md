@@ -57,20 +57,26 @@ orgzr --db a.db sync import b.json                          # device A
 Strategies: `merge` (default), `prefer-me`, `prefer-them`, `mirror-me`, `mirror-them`;
 per plug with `-s shopz=mirror-them`.
 
-Sync over the local network (Wi-Fi). Pair once, comparing a 6-digit code, then sync with no input:
+Sync over the network (both devices need internet access). Pair once with an invite, then sync
+with no input:
 
 ```bash
 orgzr name set "Kitchen laptop"       # this device's name (defaults to the hostname)
-orgzr peer listen                     # device A: wait for a pairing (prints the address)
-orgzr peer pair                       # device B: find A (mDNS) or use --addr <ip:port>
+orgzr peer invite                     # device A: prints an invite and waits for one pairing
+orgzr peer join <invite>              # device B: pairs with A (the invite works once, 5 minutes)
 orgzr peer list                       # trusted devices; `peer remove <name or id end>` to forget one
-orgzr sync serve                      # device A: wait for a sync
+orgzr sync serve                      # device A: serves one sync, then exits
 orgzr sync with "Kitchen laptop"      # device B: sync (-p plugs, -s strategy as for `sync import`)
 ```
 
-Add `--no-mdns` (and `--listen` / `--addr`) where multicast is blocked. The key of each device is
-`<db>.key` next to the database. Strategies chosen by the calling device apply on the serving
-device too, `mirror-*` included: pair only devices you trust.
+The transport is [iroh](https://github.com/n0-computer/iroh): each device is known by its public
+key, traffic is end-to-end encrypted, and public n0 servers help the devices find each other (they
+see IP addresses, times and sizes, not the content). Anyone holding a fresh invite can pair: send
+it only to the device to add. `--loopback` stays on one machine, for trials: `sync serve
+--loopback` prints its address, to give to `sync with <peer> --loopback <ip:port>`.
+
+The key of each device is `<db>.key` next to the database. Strategies chosen by the calling device
+apply on the serving device too, `mirror-*` included: pair only devices you trust.
 
 ### App (spike: shopping list only)
 

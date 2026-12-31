@@ -1,5 +1,8 @@
 # Spec: sync-network
 
+**Replaced by `release-0.1.md`** (TCP, Noise and mDNS were removed). Only AC-1 to AC-6, AC-24,
+AC-25 and AC-28 below still hold.
+
 Status: approved (2026-12-05, by the user)
 
 ## Goal
