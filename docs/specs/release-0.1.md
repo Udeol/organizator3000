@@ -43,7 +43,7 @@ then press one button to sync. This is the first version used for real by the ho
 
 ## Lots
 
-1. Transport: `orgzr-net` and the CLI (AC-1 to AC-25, AC-40 to AC-46).
+1. Transport: `orgzr-net` and the CLI (AC-1 to AC-25, AC-40 to AC-46, AC-53).
 2. App: screens and commands (AC-26 to AC-35, AC-37 to AC-39). Starts once `docs/design.md` is approved.
 3. Builds and test on the real devices (AC-36, OT-1 to OT-6).
 
@@ -192,8 +192,8 @@ sync button and an access to Appareils. The sync button shows one of:
 | some not reached | `<nom> injoignable. Ouvrir l'application sur cet appareil et vérifier sa connexion.` |
 | a plug skipped for its version | `Versions différentes : mettre à jour l'application sur les deux appareils.` |
 
-One line per device that needs an action (a single one for all the versions that differ), in the order of the pairing dates; then, if any, one line
-`À jour avec <noms>` for the others, names separated by commas.
+One line per device that needs an action (a single one for all the versions that differ), in the order of the
+pairing dates; then, if any, one line `À jour avec <noms>` for the others, names separated by commas.
 A device with a plug skipped for its version counts among those that need an action.
 
 **Appareils**: this device's name (editable), the paired devices (name, pairing date, remove with a
