@@ -239,3 +239,5 @@ deterministic results.
    - Forecast, as answers to real questions: "given my fixed costs, what is left to live on?",
      "at this pace, can I afford a night out this month?", "if I buy this, how long until I am
      back on my feet?".
+8. Themes, low priority (user, 2026-12-31): other colour sets, a light one included. The colours
+   of `docs/design.md` are CSS variables, so a theme only redefines them.

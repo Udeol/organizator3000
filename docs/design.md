@@ -1,0 +1,52 @@
+# Design
+
+Direction chosen by the user on 2026-12-31: dark, minimalist, one neon accent. It comes from the synthwave logo,
+without its decoration.
+
+## Rules
+
+1. One accent colour, magenta, only for what is active: the text cursor, the sync dot, the one main action of a
+   screen, a progress bar. Never for decoration.
+2. No box, card, shadow, border or icon. Space and text weight separate things.
+3. A screen shows its content and at most three controls. The rest is one step away.
+4. State is said in words when the user must act. When all is well, a dot is enough.
+5. Motion only shows work in progress, and stops under `prefers-reduced-motion`.
+
+## Colours
+
+CSS variables in `ui/style.css`, and nowhere else. A theme redefines them (roadmap).
+
+| Variable | Value | Use |
+|---|---|---|
+| `--bg` | `#121016` | background |
+| `--text` | `#ece9f1` | text |
+| `--muted` | `#a39dae` | secondary text, checked items, placeholders |
+| `--line` | `#302b39` | track of a progress bar, underline of an unfocused field |
+| `--accent` | `#ff4fcb` | accent |
+
+Text contrast is at least 4.5:1. The QR code is dark modules on a `--text` square: some
+scanners do not read light on dark.
+
+## Type and space
+
+- System font. 16 px for content, 13 px for headers and secondary text, 40 px for the one key figure of a
+  screen. Weights 400 and 500.
+- 20 px side margins. Touch targets are at least 44 px high, even when what is drawn is smaller.
+- Keyboard focus stays visible: a 2 px accent outline.
+
+## Screens of 0.1
+
+**Courses**. Header: `Courses` on the left; `Appareils` and the sync dot on the right. The list: name, quantity
+in muted text; a checked item is muted and struck through. At the bottom, the add field, always there. `Vider les
+articles cochés` and `Ajouter depuis le menu` are muted text lines after the list, the first one only when an
+item is checked.
+
+The dot is the sync button. Hollow: not synced since the app started or since the last edit. Full: up to date.
+Pulsing: running. Its accessible name says the same in words. The messages of the spec (IF-5) appear on one muted
+line under the header.
+
+**Appareils**. This device's name, editable in place. The paired devices, one per line, with the date in muted
+text and `Retirer`. At the bottom, `Ajouter un appareil` (accent) and `Rejoindre un appareil`.
+
+**QR code**. The code in the centre, the time left in the header, `Copier le lien` (accent) under the code,
+`Annuler` at the bottom.

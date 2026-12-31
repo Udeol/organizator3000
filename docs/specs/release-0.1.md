@@ -1,6 +1,6 @@
 # Spec: release-0.1
 
-Status: draft (2026-12-31), waiting for approval
+Status: approved (user, 2026-12-31)
 
 ## Goal
 
@@ -164,8 +164,8 @@ confirmation), and two ways to pair:
 - `Rejoindre un appareil` opens the camera on Android, with `Coller un lien` below; on a computer, only the
   field to paste the link.
 
-**QR code**: the code, `Copier le lien` (the same invite text), the time left, `Annuler`. Closing the screen cancels the invite. Once paired, both
-devices show `Appairé avec <nom>` and run a first sync, started by the device that joined.
+**QR code**: the code, `Copier le lien` (the same invite text), the time left, `Annuler`. Closing the screen
+cancels the invite. Once paired, both devices show `Appairé avec <nom>` and run a first sync, started by the device that joined.
 
 Default device name: the hostname on macOS (5b rule), `Téléphone Android` on Android.
 
@@ -252,8 +252,8 @@ App (screen logic tested with a fake `invoke`; commands tested in Rust with `Rea
   the message names the second one.
 - AC-28: given a sync running, then the button is disabled and an item can be added and checked.
 - AC-29: given the list open on A, when B syncs with A, then A's list shows B's items without any action on A.
-- AC-30: when `invite_start` runs, then it returns an SVG, the invite text and an expiry 5 min ahead; when the QR screen closes,
-  then joining with that invite is refused.
+- AC-30: when `invite_start` runs, then it returns an SVG, the invite text and an expiry 5 min ahead; when the QR
+  screen closes, then joining with that invite is refused.
 - AC-31: when `join` receives any other text, scanned or pasted, then the message is
   `Ce code ne vient pas d'orgzr.` and nothing is stored. Spaces and line breaks around a valid text are ignored.
 - AC-32: when a device is removed, then it leaves the list after a confirmation, and its next sync is refused.
@@ -298,8 +298,8 @@ Builds
 - D-3: whoever has the QR code or the link is paired, without a second confirmation (user, 2026-12-31). It lasts
   5 minutes, works once, and the paired device's name appears at once. Rejected: comparing a 6-digit code (one
   more step, and the 5b code can be ground by an attacker).
-- D-4: internet needed on both sides in 0.1 (user, 2026-12-31). Local discovery on Android needs a multicast lock and one more
-  dependency. To reconsider if it is missed in real use.
+- D-4: internet needed on both sides in 0.1 (user, 2026-12-31). Local discovery on Android needs a multicast
+  lock and one more dependency. To reconsider if it is missed in real use.
 - D-5: snapshots are compressed, not turned into deltas. Relay trial: 100 kB took 4 s; 100 items are 3.7 kB
   compressed. Deltas wait for a measured need, probably with budgetz.
 - D-6: French and English from the start (user, 2026-12-31). Two JSON files and one lookup function, no i18n
