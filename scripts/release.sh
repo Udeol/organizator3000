@@ -32,6 +32,7 @@ apk="$dist/orgzr-$version.apk"
 "$tools/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --v4-signing-enabled false "$apk"
 
 "$tools/apksigner" verify "$apk"
-"$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk" | grep -q 'allowBackup.*=false' ||
+# Not grep -q: it stops reading early, and under pipefail that can fail the whole check.
+"$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk" | grep 'allowBackup.*=false' >/dev/null ||
   { echo "allowBackup is not false in $apk" >&2; exit 1; }
 ls -lh "$dist"
