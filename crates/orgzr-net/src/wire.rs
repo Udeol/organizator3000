@@ -131,8 +131,25 @@ pub(crate) async fn receive<T: DeserializeOwned + Send + 'static>(
     limit: usize,
     silence: Duration,
 ) -> Result<T, NetError> {
+    let length = receive_length(stream, silence).await?;
+    receive_body(stream, length, limit, silence).await
+}
+
+/// The first 4 bytes of a message: the length of its body.
+pub(crate) async fn receive_length(
+    stream: &mut RecvStream,
+    silence: Duration,
+) -> Result<usize, NetError> {
     let length = read_bytes(stream, 4, silence).await?;
-    let length = u32::from_be_bytes([length[0], length[1], length[2], length[3]]) as usize;
+    Ok(u32::from_be_bytes([length[0], length[1], length[2], length[3]]) as usize)
+}
+
+pub(crate) async fn receive_body<T: DeserializeOwned + Send + 'static>(
+    stream: &mut RecvStream,
+    length: usize,
+    limit: usize,
+    silence: Duration,
+) -> Result<T, NetError> {
     within_limit(length, limit)?;
     let body = read_bytes(stream, length, silence).await?;
     crate::node::blocking(move || unpack(&body, limit)).await

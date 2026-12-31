@@ -10,7 +10,7 @@ use iroh::{EndpointAddr, PublicKey};
 use orgzr_core::kit::Id;
 use orgzr_core::{MergeOptions, Strategy, TrustedPeer, valid_device_name};
 
-use crate::node::{lock, merge, sent_name};
+use crate::node::{blocking, check_format, lock, merge, sent_name};
 use crate::wire::{self, ALPN, Answer, PEER_LIMIT, Request, STRANGER_LIMIT};
 use crate::{Invite, NetError, Node, Reach, SessionReport};
 
@@ -25,17 +25,20 @@ impl Node {
         // The key dialled is the one of the invite: the secret goes to nobody else.
         let conn = self.connect(invite.addr.clone()).await?;
         let secret = invite.secret_hex();
-        let request = self
+        let (own_id, name) = self
             .shared
-            .with_core(move |core| {
-                wire::pack(&Request::Pair {
-                    secret,
-                    device_id: core.device_id(),
-                    name: sent_name(core)?,
-                })
-            })
+            .with_core(|core| Ok((core.device_id(), sent_name(core)?)))
             .await?;
+        let request = wire::pack(&Request::Pair {
+            secret,
+            device_id: own_id,
+            name,
+        })?;
         match self.exchange(&conn, &request, STRANGER_LIMIT).await? {
+            // A copy of this database: the two could not tell their edits apart.
+            Answer::Paired { device_id, .. } if device_id == own_id => {
+                Err(NetError::Protocol("the other device has our own id".into()))
+            }
             Answer::Paired { device_id, name } => {
                 let name = valid_device_name(&name)
                     .ok_or_else(|| NetError::Protocol("invalid device name".into()))?
@@ -71,23 +74,29 @@ impl Node {
         let conn = self.connect(self.address_of(&peer, addr)?).await?;
         let plugs: Vec<String> = plugs.iter().map(|p| p.to_string()).collect();
         let proposed = strategies.clone();
-        let request = self
+        let (device_id, snapshot) = self
             .shared
             .with_core(move |core| {
                 let plugs: Vec<&str> = plugs.iter().map(String::as_str).collect();
                 let mut snapshot = core.export(&plugs)?;
                 snapshot.strategies = proposed;
-                wire::pack(&Request::Sync {
-                    device_id: core.device_id(),
-                    snapshot,
-                })
+                Ok((core.device_id(), snapshot))
             })
             .await?;
+        // Compressing takes a while: away from the runtime and from the core lock.
+        let request = blocking(move || {
+            wire::pack(&Request::Sync {
+                device_id,
+                snapshot,
+            })
+        })
+        .await?;
         let theirs = match self.exchange(&conn, &request, PEER_LIMIT).await? {
             Answer::Synced { snapshot } if snapshot.device_id == peer.device_id => snapshot,
             Answer::Error { reason } => return Err(reason.into_error(request.len())),
             _ => return Err(unexpected()),
         };
+        check_format(&theirs)?;
         let merge = self
             .shared
             .with_core(move |core| {

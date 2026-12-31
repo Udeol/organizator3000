@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use data_encoding::HEXLOWER_PERMISSIVE;
 use iroh::endpoint::{Connection, Incoming, IncomingAddr, RecvStream, SendStream};
-use orgzr_core::kit::Id;
+use orgzr_core::kit::{Id, now_ms};
 use orgzr_core::{Core, MergeOptions, Snapshot, valid_device_name};
 use subtle::ConstantTimeEq;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
-use crate::node::{Shared, lock, merge, sent_name};
+use crate::node::{Shared, check_format, lock, merge, sent_name};
 use crate::wire::{self, Answer, PEER_LIMIT, Reason, Request, STRANGER_LIMIT};
 use crate::{Event, NetError, Node, SessionReport};
 
@@ -33,9 +33,14 @@ impl Node {
             tokio::select! {
                 incoming = self.shared.endpoint.accept() => {
                     let Some(incoming) = incoming else { break };
+                    let Ok(permit) = self.shared.sessions.clone().try_acquire_owned() else {
+                        incoming.refuse();
+                        continue;
+                    };
                     let (shared, on_event) = (self.shared.clone(), on_event.clone());
                     sessions.spawn(async move {
                         session(&shared, incoming, &*on_event).await;
+                        drop(permit);
                     });
                 }
                 Some(_) = sessions.join_next() => {}
@@ -45,9 +50,12 @@ impl Node {
     }
 }
 
-async fn session(shared: &Shared, incoming: Incoming, on_event: &(dyn Fn(Event) + Send + Sync)) {
-    let outcome = serve_one(shared, incoming).await;
-    on_event(outcome.unwrap_or_else(Event::Failed));
+type OnEvent = dyn Fn(Event) + Send + Sync;
+
+async fn session(shared: &Shared, incoming: Incoming, on_event: &OnEvent) {
+    if let Err(error) = serve_one(shared, incoming, on_event).await {
+        on_event(Event::Failed(error));
+    }
 }
 
 /// One connection, its single stream and who is on the other end.
@@ -56,10 +64,27 @@ struct Session {
     send: SendStream,
     recv: RecvStream,
     caller: Caller,
+    trusted: bool,
 }
 
-/// Reads the request, answers it, and waits for the caller to close.
-async fn serve_one(shared: &Shared, incoming: Incoming) -> Result<Event, NetError> {
+impl Session {
+    /// What to answer for `error`. A stranger over its limit is told it is not trusted: it may
+    /// be a device that was removed.
+    fn refusal(&self, error: &NetError) -> Option<Reason> {
+        match error {
+            NetError::MessageTooLarge { .. } if !self.trusted => Some(Reason::Untrusted),
+            _ => Reason::of(error),
+        }
+    }
+}
+
+/// Reads the request, answers it, and waits for the caller to close. A change is reported as
+/// soon as it is stored: a failed answer does not undo it.
+async fn serve_one(
+    shared: &Shared,
+    incoming: Incoming,
+    on_event: &OnEvent,
+) -> Result<(), NetError> {
     let deadline = Instant::now() + shared.options.hello_timeout;
     let mut session = open(incoming, deadline).await?;
     let handled = match read_request(shared, &mut session, deadline).await {
@@ -68,11 +93,11 @@ async fn serve_one(shared: &Shared, incoming: Incoming) -> Result<Event, NetErro
     };
     match handled {
         Ok((frame, event)) => {
-            answer(shared, &mut session, &frame).await?;
-            Ok(event)
+            on_event(event);
+            answer(shared, &mut session, &frame).await
         }
         Err(error) => {
-            if let Some(reason) = Reason::of(&error) {
+            if let Some(reason) = session.refusal(&error) {
                 // The refusal is reported here even if the caller never receives it.
                 let frame = wire::pack(&Answer::Error { reason })?;
                 let _ = answer(shared, &mut session, &frame).await;
@@ -100,18 +125,28 @@ async fn open(incoming: Incoming, deadline: Instant) -> Result<Session, NetError
         send,
         recv,
         caller,
+        trusted: false,
     })
 }
 
-/// The whole first message must be there by `deadline`.
+/// A stranger's whole message must be there by `deadline`; a trusted peer's only has to have
+/// started, then to keep coming.
 async fn read_request(
     shared: &Shared,
     session: &mut Session,
     deadline: Instant,
 ) -> Result<Request, NetError> {
-    let limit = limit_for(shared, session.caller.key).await?;
-    let hello = shared.options.hello_timeout;
-    by(deadline, wire::receive(&mut session.recv, limit, hello)).await?
+    session.trusted = is_trusted(shared, session.caller.key).await?;
+    let options = &shared.options;
+    let (hello, idle) = (options.hello_timeout, options.idle_timeout);
+    let recv = &mut session.recv;
+    let length = by(deadline, wire::receive_length(recv, hello)).await??;
+    if session.trusted {
+        wire::receive_body(recv, length, PEER_LIMIT, idle).await
+    } else {
+        let body = wire::receive_body(recv, length, STRANGER_LIMIT, hello);
+        by(deadline, body).await?
+    }
 }
 
 async fn by<T: IntoFuture>(deadline: Instant, step: T) -> Result<T::Output, NetError> {
@@ -120,12 +155,10 @@ async fn by<T: IntoFuture>(deadline: Instant, step: T) -> Result<T::Output, NetE
         .map_err(|_| NetError::Timeout)
 }
 
-/// A trusted peer may send large snapshots; anyone else, only a pair request.
-async fn limit_for(shared: &Shared, key: [u8; 32]) -> Result<usize, NetError> {
-    let trusted = shared
+async fn is_trusted(shared: &Shared, key: [u8; 32]) -> Result<bool, NetError> {
+    shared
         .with_core(move |core| Ok(core.trusted_peers()?.iter().any(|p| p.public_key == key)))
-        .await?;
-    Ok(if trusted { PEER_LIMIT } else { STRANGER_LIMIT })
+        .await
 }
 
 /// The side that sends last waits for the other to close.
@@ -166,33 +199,43 @@ async fn pair(
     device_id: Id,
     name: &str,
 ) -> Result<(Vec<u8>, Event), NetError> {
-    let name = consume_invite(shared, secret, name)?;
+    let (own_id, own_name) = shared
+        .with_core(|core| Ok((core.device_id(), sent_name(core)?)))
+        .await?;
+    let name = consume_invite(shared, secret, name, device_id == own_id)?;
+    // Packed before the peer is stored, so that nothing can fail between storing and reporting.
+    let frame = wire::pack(&Answer::Paired {
+        device_id: own_id,
+        name: own_name,
+    })?;
     let peer = shared
         .trust(device_id, name, caller.key, caller.address)
-        .await?;
-    let frame = shared
-        .with_core(|core| {
-            wire::pack(&Answer::Paired {
-                device_id: core.device_id(),
-                name: sent_name(core)?,
-            })
-        })
         .await?;
     Ok((frame, Event::Paired(peer)))
 }
 
-/// Takes the invite if the secret and the name are right, so that only one caller gets it.
-/// Returns the name to store.
-fn consume_invite(shared: &Shared, secret: &str, name: &str) -> Result<String, NetError> {
+/// Takes the invite if the request is acceptable, so that only one caller gets it. Returns the
+/// name to store.
+fn consume_invite(
+    shared: &Shared,
+    secret: &str,
+    name: &str,
+    own_id: bool,
+) -> Result<String, NetError> {
     let secret = HEXLOWER_PERMISSIVE
         .decode(secret.as_bytes())
         .unwrap_or_default();
     let mut open = lock(&shared.invite);
     let accepted = open.as_ref().is_some_and(|invite| {
-        invite.expires > std::time::Instant::now() && bool::from(invite.secret[..].ct_eq(&secret))
+        !invite.expired(std::time::Instant::now(), now_ms())
+            && bool::from(invite.secret[..].ct_eq(&secret))
     });
     if !accepted {
         return Err(NetError::InviteRefused);
+    }
+    // A copy of this database: the two could not tell their edits apart.
+    if own_id {
+        return Err(NetError::Protocol("the caller has our own id".into()));
     }
     let name =
         valid_device_name(name).ok_or_else(|| NetError::Protocol("invalid device name".into()))?;
@@ -215,6 +258,7 @@ fn sync(
     if theirs.device_id != peer.device_id {
         return Err(NetError::Protocol("snapshot from another device".into()));
     }
+    check_format(theirs)?;
     let plugs: Vec<&str> = theirs.plugs.iter().map(|p| p.id.as_str()).collect();
     let mut ours = core.export(&plugs)?;
     ours.ack = Some(theirs.seq);
@@ -223,6 +267,7 @@ fn sync(
         strategies: theirs.strategies.clone(),
         acked_seq: Some(ours.seq),
     };
+    // Packed under the lock and before the merge: an answer too large leaves the database as is.
     let frame = wire::pack(&Answer::Synced { snapshot: ours })?;
     let merge = merge(core, theirs, options)?;
     Ok((frame, Event::Synced(SessionReport { peer, merge })))

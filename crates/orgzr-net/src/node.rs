@@ -5,13 +5,21 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use iroh::endpoint::{PortmapperConfig, presets};
+use iroh::endpoint::{PortmapperConfig, QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMode};
 use orgzr_core::kit::{Id, now_ms};
-use orgzr_core::{Core, MergeOptions, MergeReport, Snapshot, TrustedPeer};
+use orgzr_core::{Core, MergeOptions, MergeReport, Snapshot, TrustedPeer, sync};
+use tokio::sync::Semaphore;
 
 use crate::wire::ALPN;
 use crate::{Identity, Invite, NetError};
+
+/// Connections served at once; the next ones are refused.
+const SESSIONS: u32 = 16;
+/// What one connection may make us buffer.
+const RECEIVE_WINDOW: u32 = 1_250_000;
+/// Small, so that a write that progresses means the other side receives.
+const SEND_WINDOW: u64 = 256 * 1024;
 
 pub type SharedCore = Arc<Mutex<Core>>;
 
@@ -26,9 +34,9 @@ pub enum Reach {
 
 pub struct Options {
     pub connect_timeout: Duration,
-    /// For the whole first message of a connection.
+    /// For the connection and the first 4 bytes; for a stranger, for its whole first message.
     pub hello_timeout: Duration,
-    /// Longest silence allowed afterwards.
+    /// Longest silence allowed afterwards, snapshots of a trusted peer included.
     pub idle_timeout: Duration,
     pub invite_ttl: Duration,
 }
@@ -69,6 +77,8 @@ pub(crate) struct Shared {
     pub(crate) options: Options,
     /// The invite that pairing accepts now, if any.
     pub(crate) invite: Mutex<Option<Pending>>,
+    /// One permit per connection being served.
+    pub(crate) sessions: Arc<Semaphore>,
     /// Loopback address of the devices paired since the start, by public key.
     pub(crate) addresses: Mutex<HashMap<[u8; 32], SocketAddr>>,
 }
@@ -76,6 +86,15 @@ pub(crate) struct Shared {
 pub(crate) struct Pending {
     pub(crate) secret: [u8; 16],
     pub(crate) expires: Instant,
+    pub(crate) expires_at: i64,
+}
+
+impl Pending {
+    /// Either clock is enough: the monotonic one stops while the device sleeps, the system one
+    /// can be set back.
+    pub(crate) fn expired(&self, now: Instant, wall_ms: i64) -> bool {
+        now >= self.expires || wall_ms >= self.expires_at
+    }
 }
 
 impl Node {
@@ -98,6 +117,7 @@ impl Node {
         let endpoint = builder
             .secret_key(id.secret())
             .alpns(vec![ALPN.to_vec()])
+            .transport_config(limits())
             .bind()
             .await
             .map_err(NetError::lost)?;
@@ -108,6 +128,7 @@ impl Node {
                 reach,
                 options,
                 invite: Mutex::new(None),
+                sessions: Arc::new(Semaphore::new(SESSIONS as usize)),
                 addresses: Mutex::default(),
             }),
         })
@@ -136,14 +157,16 @@ impl Node {
         let mut secret = [0u8; 16];
         getrandom::fill(&mut secret)
             .map_err(|e| NetError::Io(std::io::Error::other(e.to_string())))?;
+        let expires_at = now_ms() + options.invite_ttl.as_millis() as i64;
         *lock(&self.shared.invite) = Some(Pending {
             secret,
             expires: Instant::now() + options.invite_ttl,
+            expires_at,
         });
         Ok(Invite {
             addr: self.addr(),
             secret,
-            expires_at: now_ms() + options.invite_ttl.as_millis() as i64,
+            expires_at,
         })
     }
 
@@ -151,9 +174,13 @@ impl Node {
         *lock(&self.shared.invite) = None;
     }
 
-    /// Closes every session and waits until the other sides are told. Dropping the node does the
-    /// same without waiting, which a process about to exit cannot rely on.
+    /// Lets the sessions being served finish, at most `idle_timeout`, then closes and waits until
+    /// the other sides are told. `serve` must still be running. Dropping the node closes without
+    /// waiting, which a process about to exit cannot rely on.
     pub async fn close(&self) {
+        // Holding every permit means that no session is left.
+        let all = self.shared.sessions.acquire_many(SESSIONS);
+        let _none_left = tokio::time::timeout(self.shared.options.idle_timeout, all).await;
         self.shared.endpoint.close().await;
     }
 }
@@ -165,6 +192,16 @@ impl Drop for Node {
             runtime.spawn(async move { endpoint.close().await });
         }
     }
+}
+
+/// What a hostile caller can open and make us buffer.
+fn limits() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(1u32.into())
+        .max_concurrent_uni_streams(0u32.into())
+        .receive_window(RECEIVE_WINDOW.into())
+        .send_window(SEND_WINDOW)
+        .build()
 }
 
 impl Shared {
@@ -219,6 +256,13 @@ pub(crate) fn sent_name(core: &Core) -> Result<String, NetError> {
     Ok(core.device_name()?.unwrap_or_else(|| "unnamed".into()))
 }
 
+pub(crate) fn check_format(snapshot: &Snapshot) -> Result<(), NetError> {
+    if snapshot.format != sync::FORMAT {
+        return Err(NetError::Protocol("unsupported snapshot format".into()));
+    }
+    Ok(())
+}
+
 /// Merges `remote` for the plugs it carries, with the strategies of the calling side.
 pub(crate) fn merge(
     core: &mut Core,
@@ -229,4 +273,24 @@ pub(crate) fn merge(
         .strategies
         .retain(|plug, _| remote.plugs.iter().any(|p| &p.id == plug));
     Ok(core.merge(remote, &options)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invite_expires_when_either_clock_says_so() {
+        let now = Instant::now();
+        let pending = Pending {
+            secret: [0; 16],
+            expires: now + Duration::from_secs(60),
+            expires_at: 60_000,
+        };
+        assert!(!pending.expired(now, 59_999));
+        // The wall clock moved on while the monotonic one slept.
+        assert!(pending.expired(now, 60_000));
+        // The wall clock was set back.
+        assert!(pending.expired(now + Duration::from_secs(60), 0));
+    }
 }
