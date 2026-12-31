@@ -410,3 +410,35 @@ async fn ac_43_a_pairing_is_reported_while_the_caller_stays_connected() {
     assert_eq!(raw.recv_json().await["type"], "paired");
     raw.close();
 }
+
+/// IF-1: an invite expires `invite_ttl` after it was opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn if1_expires_at_is_now_plus_the_invite_ttl() {
+    let ttl = Duration::from_secs(90);
+    let a = device_with(
+        "Alice",
+        Options {
+            invite_ttl: ttl,
+            ..opts()
+        },
+    )
+    .await;
+    let now = || {
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .expect("after 1970")
+            .as_millis() as i64
+    };
+    let ttl = ttl.as_millis() as i64;
+
+    let before = now();
+    let invite = within(a.node.invite()).await.unwrap();
+    let after = now();
+
+    let expires_at = invite.expires_at();
+    assert!(
+        (before + ttl - 1000..=after + ttl + 1000).contains(&expires_at),
+        "expires {} ms ahead",
+        expires_at - before
+    );
+}

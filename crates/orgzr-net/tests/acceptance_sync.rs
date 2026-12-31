@@ -974,3 +974,143 @@ async fn if1_close_lets_an_answer_being_sent_finish() {
     assert_eq!(answer["type"], "synced");
     within(closing).await.unwrap();
 }
+
+// --- AC-53 ---
+
+/// The server must end the connection within 2 s, though the caller keeps it open.
+async fn assert_dropped(raw: &Raw) {
+    let closed = tokio::time::timeout(Duration::from_secs(2), raw.conn.closed()).await;
+    assert!(closed.is_ok(), "still connected after 2 s");
+}
+
+/// Sends `request` as a stranger, expects the refusal `reason`, then the end of the connection.
+async fn assert_refused_and_dropped(a: &Device, request: &Value, reason: &str) {
+    let stranger = raw_endpoint(ALPN, None).await;
+    let mut raw = Raw::connect(&stranger, a.node.addr()).await;
+    raw.send_json(request).await;
+    assert_eq!(raw.recv_json().await, error_answer(reason));
+    assert_dropped(&raw).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ac53_a_stranger_refused_a_sync_is_dropped() {
+    let a = device("Alice").await;
+    let core = orgzr_core::Core::open_in_memory().unwrap();
+    let request = sync_request(core.device_id(), &core.export(&[]).unwrap());
+    assert_refused_and_dropped(&a, &request, "untrusted").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ac53_a_stranger_with_a_wrong_secret_is_dropped() {
+    let a = device("Alice").await;
+    let invite = within(a.node.invite()).await.unwrap().to_string();
+    let request = pair_request(&wrong_secret(&secret_of(&invite)), Id::new(), "Mallory");
+    assert_refused_and_dropped(&a, &request, "invite").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ac53_a_stranger_announcing_too_large_a_message_is_dropped() {
+    let a = device("Alice").await;
+    let stranger = raw_endpoint(ALPN, None).await;
+    let mut raw = Raw::connect(&stranger, a.node.addr()).await;
+    raw.send_bytes(&((64 * 1024 + 1) as u32).to_be_bytes())
+        .await;
+    assert_eq!(raw.recv_json().await, error_answer("untrusted"));
+    assert_dropped(&raw).await;
+}
+
+/// The guard of AC-53: a trusted peer still gets the whole `idle_timeout` to close (AC-43).
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ac53_a_served_trusted_peer_is_not_dropped_that_fast() {
+    let a = device("Alice").await;
+    let (endpoint, core, snapshot) = trusted_raw(&a).await;
+    let mut raw = Raw::connect(&endpoint, a.node.addr()).await;
+    raw.send_json(&sync_request(core.device_id(), &snapshot))
+        .await;
+    assert_eq!(raw.recv_json().await["type"], "synced");
+
+    let closed = tokio::time::timeout(Duration::from_millis(2500), raw.conn.closed()).await;
+
+    assert!(closed.is_err(), "dropped: {closed:?}");
+    raw.close();
+}
+
+/// IF-3 step 7, seen from the caller: the answer must be the snapshot of the dialled device.
+#[tokio::test(flavor = "multi_thread")]
+async fn if3_an_answer_with_the_snapshot_of_another_device_is_a_protocol_error() {
+    let a = device("Alice").await;
+    a.add_data("milk", "call plumber");
+    let endpoint = raw_endpoint(ALPN, None).await;
+    let mut core = orgzr_core::Core::open_in_memory().unwrap();
+    add_data(&mut core, "bread", "water plants");
+    trust_key(&mut a.lock(), core.device_id(), raw_key(&endpoint), "Raw");
+    let before = a.state();
+
+    let serve = async {
+        let mut raw = Raw::accept(&endpoint).await;
+        let request = raw.recv_json().await;
+        let mut snapshot = core.export(&[]).unwrap();
+        snapshot.device_id = Id::new();
+        snapshot.ack = request["snapshot"]["seq"].as_i64();
+        snapshot.strategies = all_merge();
+        raw.send_json(&json!({"type": "synced", "snapshot": snapshot}))
+            .await;
+        raw.wait_closed().await;
+    };
+    let call = sync_at(
+        &a,
+        core.device_id(),
+        Some(raw_socket(&endpoint)),
+        all_merge(),
+    );
+    let (_, result) = tokio::join!(serve, call);
+
+    let e = err_of(result);
+    assert!(matches!(e, NetError::Protocol(_)), "{e:?}");
+    assert_eq!(a.state(), before);
+}
+
+/// Only a missing ALPN means another version: any other close at the handshake is `Unreachable`.
+#[tokio::test(flavor = "multi_thread")]
+async fn if1_a_connection_refused_at_the_handshake_is_unreachable() {
+    let a = device("Alice").await;
+    let busy = raw_endpoint(ALPN, None).await;
+    let peer = Id::new();
+    trust_key(&mut a.lock(), peer, raw_key(&busy), "Busy");
+    let addr = raw_socket(&busy);
+    let refused = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = refused.clone();
+    let serving = tokio::spawn(async move {
+        while let Some(incoming) = busy.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            incoming.refuse();
+        }
+    });
+
+    let e = err_of(sync_at(&a, peer, Some(addr), all_merge()).await);
+
+    assert!(matches!(e, NetError::Unreachable), "{e:?}");
+    assert!(
+        refused.load(Ordering::SeqCst) > 0,
+        "control: nothing refused"
+    );
+    serving.abort();
+}
+
+/// IF-3 step 4: a failure of the serving side's database is `internal`, `Remote` for the caller.
+#[tokio::test(flavor = "multi_thread")]
+async fn if3_a_serving_side_whose_database_fails_answers_internal() {
+    let (mut a, b) = paired().await;
+    b.add_data("bread", "water plants");
+    a.lock()
+        .ctx()
+        .conn()
+        .execute_batch("DROP TABLE shopping_item")
+        .unwrap();
+
+    let e = err_of(try_sync(&b, &a).await);
+
+    assert!(matches!(e, NetError::Remote(_)), "{e:?}");
+    let e = a.failure().await;
+    assert!(matches!(e, NetError::Core(_)), "{e:?}");
+}

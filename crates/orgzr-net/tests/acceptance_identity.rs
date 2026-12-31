@@ -219,3 +219,21 @@ fn if1_public_key_is_the_iroh_endpoint_id() {
     let expected = iroh::SecretKey::from_bytes(&secret).public();
     assert_eq!(identity.public_key(), *expected.as_bytes());
 }
+
+#[test]
+fn sn_ac_2_an_unreadable_key_file_is_an_error_and_is_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("device.key");
+    let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+    std::fs::write(&path, [9u8; 32]).unwrap();
+    mode(0o000);
+    assert!(std::fs::read(&path).is_err(), "control: not run as root");
+
+    let (_, err_path) = key_error(Identity::load_or_create(&path));
+
+    assert_eq!(err_path, path);
+    let after = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(after & 0o777, 0, "permissions must not be changed");
+    mode(0o600);
+    assert_eq!(std::fs::read(&path).unwrap(), vec![9u8; 32]);
+}

@@ -64,6 +64,8 @@ async function launch(commands = {}, { confirmed = true } = {}) {
     answers,
     questions,
     seen,
+    calls,
+    listeners,
     lines: () => app.state.messages.map(render),
     sent: (command) => calls.filter((call) => call.command === command),
     async emit(event, payload) {
@@ -344,4 +346,314 @@ test("ac_39_the_inviting_device_says_so_and_leaves_the_sync_to_the_other", async
   assert.ok(run.seen.includes("Appairé avec Bob"), `messages shown: ${run.seen}`);
   assert.deepEqual(run.app.state.peers, [BOB]);
   assert.equal(run.sent("sync_now").length, 0);
+});
+
+// --- Answers given by the test, in the order it chooses ---
+
+/** A command answer that stays pending: `answer` goes in `commands`, `calls` holds one entry per call. */
+function held() {
+  const calls = [];
+  const answer = () => new Promise((resolve, reject) => calls.push({ resolve, reject }));
+  return { answer, calls };
+}
+
+const names = (items) => items.map((i) => i.name);
+const commandsAfter = (run, start) => run.calls.slice(start).map((call) => call.command);
+const INVITE_2 = { svg: "<svg id=\"2\"></svg>", text: "orgzr1:def", expires_at: 1_700_000_600_000 };
+const VERSIONS = "Versions différentes : mettre à jour l'application sur les deux appareils.";
+
+for (const [action, command, act] of [
+  ["remove", "shop_remove", (app) => app.remove("1")],
+  ["check", "shop_set_checked", (app) => app.check("1", true)],
+]) {
+  test(`test_ac47_${action}_of_a_vanished_item_shows_why_and_reloads_the_list`, async () => {
+    const run = await launch({
+      shop_list: [item("1", "bread"), item("2", "eggs")],
+      [command]: fail("invalid_id"),
+    });
+    run.answers.shop_list = [item("2", "eggs")];
+
+    await act(run.app);
+    await settle();
+
+    assert.equal(run.sent(command).length, 1);
+    assert.deepEqual(names(run.app.state.items), ["eggs"]);
+    assert.deepEqual(run.app.state.messages.map((m) => m.key), ["error.invalid_id"]);
+  });
+}
+
+for (const [way, leave, screen] of [
+  ["devices", (app) => app.open("devices"), "devices"],
+  ["the_list", (app) => app.open("list"), "list"],
+  ["back", (app) => app.back(), "devices"],
+]) {
+  test(`test_ac49_a_join_that_succeeds_after_leaving_for_${way}_keeps_that_screen`, async () => {
+    const join = held();
+    const run = await launch({
+      join: join.answer,
+      sync_now: [{ id: BOB.id, name: "Bob", status: "ok" }],
+    });
+    await run.app.open("join");
+    const joining = run.app.join("orgzr1:abc");
+    await settle();
+    await leave(run.app);
+    await settle();
+    assert.equal(run.app.state.screen, screen);
+
+    run.answers.peers = [BOB];
+    join.calls[0].resolve(BOB);
+    await joining;
+    await settle();
+
+    assert.equal(run.app.state.screen, screen);
+    assert.ok(run.seen.includes("Appairé avec Bob"), `messages shown: ${run.seen}`);
+    assert.equal(run.sent("sync_now").length, 1);
+    assert.deepEqual(run.app.state.peers, [BOB]);
+  });
+}
+
+test("test_ac49_an_invite_opened_during_a_join_stays_valid", async () => {
+  const join = held();
+  const run = await launch({
+    join: join.answer,
+    invite_start: INVITE,
+    sync_now: [{ id: BOB.id, name: "Bob", status: "ok" }],
+  });
+  await run.app.open("join");
+  const joining = run.app.join("orgzr1:abc");
+  await settle();
+  await run.app.open("devices");
+  await run.app.open("invite");
+  await settle();
+
+  run.answers.peers = [BOB];
+  join.calls[0].resolve(BOB);
+  await joining;
+  await settle();
+
+  assert.equal(run.app.state.screen, "invite");
+  assert.deepEqual(run.app.state.invite, INVITE);
+  assert.equal(run.sent("invite_cancel").length, 0);
+  assert.ok(run.seen.includes("Appairé avec Bob"), `messages shown: ${run.seen}`);
+  assert.equal(run.sent("sync_now").length, 1);
+});
+
+test("test_ac50_a_reopened_qr_screen_waits_for_the_first_invite_to_be_cancelled", async () => {
+  const start = held();
+  const cancel = held();
+  const run = await launch({ invite_start: start.answer, invite_cancel: cancel.answer });
+  await run.app.open("devices");
+  const before = run.calls.length;
+  const invites = () => commandsAfter(run, before).filter((c) => c.startsWith("invite_"));
+
+  const opened = [run.app.open("invite")];
+  await settle();
+  opened.push(run.app.open("devices"));
+  await settle();
+  opened.push(run.app.open("invite"));
+  await settle();
+  // A cancel sent before the first answer is harmless as long as another follows it.
+  assert.equal(run.sent("invite_start").length, 1, `sent: ${invites()}`);
+  const early = cancel.calls.length;
+  for (const call of cancel.calls) call.resolve(null);
+  await settle();
+
+  start.calls[0].resolve(INVITE);
+  await settle();
+  assert.equal(run.sent("invite_start").length, 1, "the first invite is not cancelled yet");
+  assert.equal(cancel.calls.length, early + 1, `sent: ${invites()}`);
+
+  cancel.calls.at(-1).resolve(null);
+  await settle();
+  assert.equal(run.sent("invite_start").length, 2, `sent: ${invites()}`);
+  start.calls[1].resolve(INVITE_2);
+  await Promise.all(opened);
+  await settle();
+
+  assert.equal(run.app.state.screen, "invite");
+  assert.deepEqual(run.app.state.invite, INVITE_2);
+  assert.equal(cancel.calls.length, early + 1, "the second invite must stay open");
+});
+
+test("test_ac51_a_second_list_command_waits_for_the_first_answer", async () => {
+  const add = held();
+  const check = held();
+  const run = await launch({ shop_add: add.answer, shop_set_checked: check.answer });
+
+  const first = run.app.add("milk");
+  const second = run.app.check("1", true);
+  await settle();
+  assert.equal(add.calls.length, 1);
+  assert.equal(check.calls.length, 0, "sent before the first one answered");
+
+  add.calls[0].resolve([item("1", "milk")]);
+  await settle();
+  assert.equal(check.calls.length, 1);
+  check.calls[0].resolve([item("1", "milk", true)]);
+  await Promise.all([first, second]);
+  await settle();
+  assert.deepEqual(run.app.state.items, [item("1", "milk", true)]);
+});
+
+test("test_ac51_remove_and_add_from_plan_are_sent_one_at_a_time", async () => {
+  const remove = held();
+  const plan = held();
+  const run = await launch({
+    shop_list: [item("1", "milk")],
+    shop_remove: remove.answer,
+    shop_from_latest_plan: plan.answer,
+  });
+
+  const first = run.app.remove("1");
+  const second = run.app.addFromPlan();
+  await settle();
+  assert.equal(remove.calls.length, 1);
+  assert.equal(plan.calls.length, 0, "sent before the first one answered");
+
+  remove.calls[0].resolve([]);
+  await settle();
+  assert.equal(plan.calls.length, 1);
+  plan.calls[0].resolve([item("2", "rice")]);
+  await Promise.all([first, second]);
+});
+
+test("test_ac51_a_command_waits_for_the_reload_after_data_changed", async () => {
+  const reload = held();
+  const add = held();
+  const run = await launch({ shop_add: add.answer });
+  run.answers.shop_list = reload.answer;
+
+  const reloaded = run.listeners.data_changed({ event: "data_changed" });
+  await settle();
+  const added = run.app.add("milk");
+  await settle();
+  assert.equal(reload.calls.length, 1);
+  assert.equal(add.calls.length, 0, "sent while the reload was pending");
+
+  reload.calls[0].resolve([item("2", "eggs")]);
+  await settle();
+  assert.equal(add.calls.length, 1);
+  add.calls[0].resolve([item("2", "eggs"), item("3", "milk")]);
+  await Promise.all([reloaded, added]);
+  await settle();
+  assert.deepEqual(names(run.app.state.items), ["eggs", "milk"]);
+});
+
+test("test_ac51_the_reload_after_data_changed_waits_for_a_pending_command", async () => {
+  const reload = held();
+  const add = held();
+  const run = await launch({ shop_add: add.answer });
+  run.answers.shop_list = reload.answer;
+
+  const added = run.app.add("milk");
+  await settle();
+  const reloaded = run.listeners.data_changed({ event: "data_changed" });
+  await settle();
+  assert.equal(add.calls.length, 1);
+  assert.equal(reload.calls.length, 0, "reloaded while a command was pending");
+
+  add.calls[0].resolve([item("1", "milk")]);
+  await settle();
+  assert.equal(reload.calls.length, 1);
+  reload.calls[0].resolve([item("1", "milk"), item("2", "eggs")]);
+  await Promise.all([added, reloaded]);
+  await settle();
+  assert.deepEqual(names(run.app.state.items), ["milk", "eggs"]);
+});
+
+test("test_ac51_a_failed_command_does_not_hold_the_next_one_back", async () => {
+  const add = held();
+  const check = held();
+  const run = await launch({ shop_add: add.answer, shop_set_checked: check.answer });
+
+  const first = run.app.add("milk");
+  const second = run.app.check("1", true);
+  await settle();
+  assert.equal(check.calls.length, 0, "sent before the first one answered");
+  add.calls[0].reject({ code: "database" });
+  await settle();
+  assert.equal(check.calls.length, 1);
+  check.calls[0].resolve([item("1", "milk", true)]);
+  await Promise.all([first, second]);
+});
+
+// `state.synced` is the full dot of docs/design.md.
+test("test_ac52_a_device_that_pairs_during_a_sync_keeps_its_message_and_a_hollow_dot", async () => {
+  const sync = held();
+  const run = await launch({ peers: [BOB], sync_now: sync.answer });
+  const syncing = run.app.pressSync();
+  await settle();
+
+  run.answers.peers = [BOB, peer("id-carol", "Carol", 2)];
+  await run.emit("paired", { name: "Carol" });
+  sync.calls[0].resolve([{ id: BOB.id, name: "Bob", status: "ok" }]);
+  await syncing;
+  await settle();
+
+  assert.ok(run.lines().includes("Appairé avec Carol"), `messages: ${run.lines()}`);
+  assert.equal(run.app.state.synced, false);
+});
+
+test("test_ac52_a_join_that_succeeds_during_a_sync_keeps_its_message_and_a_hollow_dot", async () => {
+  const sync = held();
+  const carol = peer("id-carol", "Carol", 2);
+  const run = await launch({ peers: [BOB], sync_now: sync.answer, join: carol });
+  const syncing = run.app.pressSync();
+  await settle();
+
+  await run.app.open("devices");
+  await run.app.open("join");
+  run.answers.peers = [BOB, carol];
+  const joining = run.app.join("orgzr1:abc");
+  await settle();
+  sync.calls[0].resolve([{ id: BOB.id, name: "Bob", status: "ok" }]);
+  await settle();
+
+  // The first sync of the new pairing, if already sent, is still pending here.
+  assert.ok(run.lines().includes("Appairé avec Carol"), `messages: ${run.lines()}`);
+  assert.equal(run.app.state.synced, false);
+  for (const call of sync.calls.slice(1)) call.resolve([]);
+  await Promise.all([syncing, joining]);
+});
+
+for (const [from, parent] of [["invite", "devices"], ["join", "devices"], ["devices", "list"]]) {
+  test(`test_ac54_back_from_${from}_goes_to_${parent}`, async () => {
+    const run = await launch({ invite_start: INVITE });
+    await run.app.open("devices");
+    await run.app.open(from);
+    await settle();
+
+    assert.equal(await run.app.back(), true);
+    await settle();
+
+    assert.equal(run.app.state.screen, parent);
+    assert.equal(run.sent("invite_cancel").length, from === "invite" ? 1 : 0);
+  });
+}
+
+test("test_ac54_back_on_the_list_answers_false_and_does_nothing", async () => {
+  const run = await launch({ shop_list: [item("1", "bread")] });
+  const before = structuredClone(run.app.state);
+  const sent = run.calls.length;
+
+  assert.equal(await run.app.back(), false);
+  await settle();
+
+  assert.deepEqual(run.app.state, before);
+  assert.equal(run.calls.length, sent);
+});
+
+test("test_ac55_several_devices_with_another_version_give_one_line", async () => {
+  const run = await synced(["Bob", "version_skipped"], ["Carol", "version_skipped"]);
+  assert.deepEqual(run.lines(), [VERSIONS]);
+});
+
+test("test_ac55_the_single_line_keeps_the_other_devices_lines", async () => {
+  const run = await synced(
+    ["Phone", "unreachable"],
+    ["Bob", "version_skipped"],
+    ["Carol", "version_skipped"],
+    ["Dan", "ok"],
+  );
+  assert.deepEqual(run.lines(), [UNREACHABLE("Phone"), VERSIONS, "À jour avec Dan"]);
 });

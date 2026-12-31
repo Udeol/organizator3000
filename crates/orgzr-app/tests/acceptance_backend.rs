@@ -574,3 +574,94 @@ async fn ac_39_a_pasted_link_pairs_both_devices() {
     assert_eq!(b.sync().await, [status("Alice", "ok")]);
     assert_eq!(a.items(), ["eggs"]);
 }
+
+// --- AC-47 ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ac47_a_command_on_an_item_that_no_longer_exists_is_an_invalid_id() {
+    let a = app("Alice").await;
+    let items = list(ok(a.backend.shop_add("bread", None)));
+    let id = items[0]["id"].as_str().unwrap().to_string();
+    ok(a.backend.shop_remove(&id));
+
+    assert_eq!(code(a.backend.shop_remove(&id)), "invalid_id");
+    assert_eq!(code(a.backend.shop_set_checked(&id, true)), "invalid_id");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ac47_a_well_formed_id_that_names_no_item_is_an_invalid_id() {
+    let a = app("Alice").await;
+    let unknown = Id::new().to_string();
+
+    assert_eq!(code(a.backend.shop_remove(&unknown)), "invalid_id");
+    assert_eq!(
+        code(a.backend.shop_set_checked(&unknown, true)),
+        "invalid_id"
+    );
+}
+
+// --- AC-48 ---
+
+/// Pairs an app with a bare node whose list holds "eggs" and "odd", syncs, and returns the app.
+/// `damage` is the SQL assignment that spoils "odd" before it is sent.
+async fn synced_with_a_peer_holding(damage: &str) -> App {
+    let core = Arc::new(Mutex::new(Core::open_in_memory().unwrap()));
+    {
+        let mut core = core.lock().unwrap();
+        core.set_device_name("Other").unwrap();
+        core.shopz().add(NewItem::new("eggs", None)).unwrap();
+        core.shopz().add(NewItem::new("odd", None)).unwrap();
+        let changed = core
+            .ctx()
+            .conn()
+            .execute(
+                &format!("UPDATE shopping_item SET {damage} WHERE name = 'odd'"),
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "control");
+    }
+    let id = Identity::generate();
+    let node = Arc::new(
+        within(Node::start(core, &id, Reach::Loopback, opts()))
+            .await
+            .unwrap(),
+    );
+    let serving = node.clone();
+    tokio::spawn(async move { serving.serve(|_| {}).await });
+    let a = app("Alice").await;
+    let text = node.invite().await.unwrap().to_string();
+    ok(within(a.backend.join(&text)).await);
+    assert_eq!(a.sync().await, [status("Other", "ok")]);
+    a
+}
+
+/// The list opens with both items, and the spoilt one can be removed.
+fn assert_opens_and_removes_the_odd_item(a: &App) {
+    assert_eq!(a.items(), ["eggs", "odd"]);
+    let items = list(ok(a.backend.shop_list()));
+    let odd = items.iter().find(|i| i["name"] == "odd").unwrap();
+
+    ok(a.backend.shop_remove(odd["id"].as_str().unwrap()));
+
+    assert_eq!(a.items(), ["eggs"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ac48_an_unknown_source_with_a_ref_that_is_not_an_id_is_listed_and_removable() {
+    let a = synced_with_a_peer_holding("source = 'recipe', source_ref = 'page 12'").await;
+    assert_opens_and_removes_the_odd_item(&a);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ac48_a_checked_that_is_not_a_boolean_is_listed_and_removable() {
+    let a = synced_with_a_peer_holding("checked = 'yes'").await;
+    assert_opens_and_removes_the_odd_item(&a);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ac48_an_unknown_source_with_a_valid_ref_is_listed_and_removable() {
+    let damage = format!("source = 'recipe', source_ref = '{}'", Id::new());
+    let a = synced_with_a_peer_holding(&damage).await;
+    assert_opens_and_removes_the_odd_item(&a);
+}
