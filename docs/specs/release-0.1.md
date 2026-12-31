@@ -192,7 +192,7 @@ sync button and an access to Appareils. The sync button shows one of:
 | some not reached | `<nom> injoignable. Ouvrir l'application sur cet appareil et vérifier sa connexion.` |
 | a plug skipped for its version | `Versions différentes : mettre à jour l'application sur les deux appareils.` |
 
-One line per device that needs an action, in the order of the pairing dates; then, if any, one line
+One line per device that needs an action (a single one for all the versions that differ), in the order of the pairing dates; then, if any, one line
 `À jour avec <noms>` for the others, names separated by commas.
 A device with a plug skipped for its version counts among those that need an action.
 
@@ -251,7 +251,7 @@ export function createApp({ invoke, listen, confirm }); // confirm(key, params) 
 // app.state: { screen: "list"|"devices"|"invite"|"join", items, peers, device, invite, syncing,
 //              messages: [{ key, params }] }
 // app.onChange(callback); all actions are async: start, pressSync, add(text), check(id, checked), remove(id),
-// clearChecked, addFromPlan, open(screen), removePeer(id), setName(name), join(text)
+// clearChecked, addFromPlan, back, open(screen), removePeer(id), setName(name), join(text)
 ```
 
 A message about one device has its name in `params.name`; for an `error.<code>` key, `app.js` then writes
@@ -370,6 +370,23 @@ App (`crates/orgzr-app/tests/acceptance_ui.test.mjs`, run with `node --test`, no
 - AC-38: given a system language of `fr-FR`, `fr-CA`, `en-US` and `de-DE`, then the app shows French, French,
   English and English.
 - AC-39: given two devices, when one copies its link and the other pastes it, then they are paired as by QR code.
+- AC-47: when a command names an item that no longer exists, then it fails with `invalid_id` and the list is
+  reloaded.
+- AC-48: given a trusted peer whose snapshot has an item with an unknown `source` and a `source_ref` that is not an
+  id, or a `checked` that is not a boolean, when it is merged, then the list still opens and that item can be
+  removed.
+- AC-49: given a join in progress, when the user leaves the screen and the join then succeeds, then the screen shown
+  stays, the pairing is announced there and the first sync runs. An invite opened meanwhile stays valid.
+- AC-50: given an `invite_start` still running, when the QR code screen is closed and opened again, then the next
+  `invite_start` is sent only once the first has answered and its invite is cancelled.
+- AC-51: given two list commands sent one after the other, then the second is sent only once the first has
+  answered, reloads after `data_changed` included.
+- AC-52: given a sync running, when another device is paired, then the pairing message stays and the dot does not
+  say "up to date" at the end of that sync.
+- AC-53: given a stranger that was refused, when it stays connected, then the server drops it within 2 s.
+- AC-54: `back()` on `createApp` goes to the parent screen (invite and join to Appareils, Appareils to Courses) and
+  answers true; on Courses it answers false and does nothing.
+- AC-55: when several devices have another version, then `Versions différentes…` is shown once.
 
 Builds (checked by hand after the build, not in the test suite, since the script runs the suite)
 - AC-36: when `scripts/release.sh` runs on this Mac, then `dist/` holds the `.dmg` and the `.apk`, `apksigner
@@ -389,6 +406,7 @@ Builds (checked by hand after the build, not in the test suite, since the script
 | EC-8: stranger connects and stalls | dropped, others are still served | AC-15 |
 | EC-9: camera permission refused | message says where to allow it in Android settings | OT-2 |
 | EC-10: Local Network refused on macOS | sync still works through a relay, more slowly | OT-3 |
+| EC-12: Android back button | parent screen; leaves the app from Courses | AC-54 |
 | EC-11: phone changes network, or the app returns from the background | next sync works without a restart | OT-4 |
 
 ## Decisions
@@ -414,6 +432,8 @@ Builds (checked by hand after the build, not in the test suite, since the script
   means (AirDrop, message, mail). Whoever intercepts it within 5 minutes and uses it first would be paired, but
   shows up by name on the inviting screen, and the real device is then refused. Rejected for 0.1: a short code
   to type, which needs a password-authenticated exchange (Bramble does it with CPace); a webcam scanner.
+- D-9: leaving the join screen does not undo a pairing that succeeds: the other device has already stored this one.
+  It is announced, and can be removed in Appareils.
 
 ## Out of scope for tests
 
@@ -425,6 +445,8 @@ Checked by hand on the user's Mac and phone, with the steps written in the lot 3
 - OT-3: the macOS Local Network prompt, accepted and refused. The user is warned before the first launch.
 - OT-4: sync after switching from Wi-Fi to mobile data, and after 10 minutes in the background.
 - OT-5: installing the `.apk` over a previous one keeps the data.
+- OT-8: on Android, the keyboard does not cover the add field; the back button; leaving the camera within a second
+  turns it off; a real QR code (it lists every address of the Mac, so it is dense) is read at once.
 - OT-7: the language on macOS and Android: the web view may not report the system language as is.
 - OT-6: the look of the screens, against `docs/design.md`.
 
