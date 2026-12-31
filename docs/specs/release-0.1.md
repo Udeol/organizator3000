@@ -102,6 +102,9 @@ pub struct Invite { /* addr: EndpointAddr, secret: [u8; 16], expires_at: i64 (ms
 same time on one `Arc<Node>`. `Node::start` needs no network: offline, it succeeds. `Identity::generate`,
 `load_or_create`, `public_key` stay; the key file holds the 32 bytes of the iroh `SecretKey`, `public_key` is the
 endpoint id. `SessionReport { peer, merge }` stays.
+A device without a stored name sends `unnamed`, as in 5b. With `Loopback`, both sides of a pairing remember the
+address of the other. Another key than the dialled one at an address is `Unreachable`. Every refusal by the
+serving side, pairing or sync, is also a `Failed` event there.
 
 `NetError` keeps `Io`, `Timeout`, `KeyFile`, `UntrustedPeer`, `MessageTooLarge`, `Protocol`, `Remote`, `Core`.
 It gains `Unreachable` (no connection within `connect_timeout`), `InvalidInvite` (text that is not an invite),
