@@ -1,128 +1,104 @@
-//! orgzr GUI: thin Tauri commands over the core. The UI lives in `ui/`.
-//!
-//! Spike scope: the shopping list only.
+//! orgzr GUI: thin Tauri commands and events over [`Backend`]. The UI lives in `ui/`.
+
+mod backend;
+mod error;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 
-use orgzr_core::kit::Id;
-use orgzr_core::shopz::{Item, NewItem, Source};
-use orgzr_core::{Core, CoreError};
-use serde::Serialize;
-use tauri::{Manager, State};
+use orgzr_net::{Options, Reach};
+use tauri::{AppHandle, Emitter, Manager, State};
 
-/// The core, or why it could not be opened (shown by the UI instead of crashing, e.g.
-/// when another app instance holds the lock).
-struct AppState(Result<Mutex<Core>, String>);
+pub use backend::{
+    AppEvent, Backend, DeviceView, ImportView, InviteView, ItemView, PeerView, SyncView,
+};
+pub use error::{AppError, error_code};
 
-type CmdResult<T> = Result<T, String>;
+/// The backend, or why it could not start (every command then answers so, and the UI says it).
+struct AppState(Result<Backend, AppError>);
 
 impl AppState {
-    fn with<T>(&self, f: impl FnOnce(&mut Core) -> Result<T, CoreError>) -> CmdResult<T> {
-        let core = self.0.as_ref().map_err(Clone::clone)?;
-        let mut core = core.lock().map_err(|_| "internal error: state poisoned")?;
-        f(&mut core).map_err(|e| e.to_string())
+    fn backend(&self) -> Result<&Backend, AppError> {
+        self.0.as_ref().map_err(|e| *e)
     }
 }
 
-/// An item as the UI sees it.
-#[derive(Serialize)]
-struct ItemView {
-    id: String,
-    name: String,
-    quantity: Option<String>,
-    checked: bool,
-    from_plan: bool,
-}
+type CmdResult<T> = Result<T, AppError>;
 
-impl From<Item> for ItemView {
-    fn from(item: Item) -> Self {
-        Self {
-            id: item.id.to_string(),
-            name: item.name,
-            quantity: item.quantity,
-            checked: item.checked,
-            from_plan: matches!(item.source, Source::MealPlan(_)),
-        }
-    }
-}
+// `async` keeps the blocking commands off the main thread: a merge may hold the core a while.
 
-#[derive(Serialize)]
-struct ImportView {
-    added: usize,
-    skipped: Vec<String>,
-    items: Vec<ItemView>,
-}
-
-fn items(core: &mut Core) -> Result<Vec<ItemView>, CoreError> {
-    Ok(core.shopz().list()?.into_iter().map(Into::into).collect())
-}
-
-fn parse_id(id: &str) -> CmdResult<Id> {
-    id.parse().map_err(|_| format!("invalid item id: {id}"))
-}
-
-// Every mutating command returns the whole list: the UI just re-renders it.
-
-#[tauri::command]
+#[tauri::command(async)]
 fn shop_list(state: State<AppState>) -> CmdResult<Vec<ItemView>> {
-    state.with(items)
+    state.backend()?.shop_list()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn shop_add(
     state: State<AppState>,
     name: String,
     quantity: Option<String>,
 ) -> CmdResult<Vec<ItemView>> {
-    state.with(|core| {
-        core.shopz().add(NewItem::new(name, quantity))?;
-        items(core)
-    })
+    state.backend()?.shop_add(&name, quantity)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn shop_set_checked(state: State<AppState>, id: String, checked: bool) -> CmdResult<Vec<ItemView>> {
-    let id = parse_id(&id)?;
-    state.with(|core| {
-        core.shopz().set_checked(id, checked)?;
-        items(core)
-    })
+    state.backend()?.shop_set_checked(&id, checked)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn shop_remove(state: State<AppState>, id: String) -> CmdResult<Vec<ItemView>> {
-    let id = parse_id(&id)?;
-    state.with(|core| {
-        core.shopz().remove(id)?;
-        items(core)
-    })
+    state.backend()?.shop_remove(&id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn shop_clear_checked(state: State<AppState>) -> CmdResult<Vec<ItemView>> {
-    state.with(|core| {
-        core.shopz().clear_checked()?;
-        items(core)
-    })
+    state.backend()?.shop_clear_checked()
 }
 
-/// Adds the ingredients of the latest saved meal plan.
-#[tauri::command]
+#[tauri::command(async)]
 fn shop_from_latest_plan(state: State<AppState>) -> CmdResult<ImportView> {
-    let report = state.with(|core| {
-        let Some(plan) = core.mealz().latest_plan()? else {
-            return Ok(None);
-        };
-        let report = core.plan_to_shopping(plan.id)?;
-        Ok(Some((report, items(core)?)))
-    })?;
-    let (report, items) = report.ok_or("no saved meal plan yet")?;
-    Ok(ImportView {
-        added: report.added.len(),
-        skipped: report.skipped,
-        items,
-    })
+    state.backend()?.shop_from_latest_plan()
+}
+
+#[tauri::command(async)]
+fn peers(state: State<AppState>) -> CmdResult<Vec<PeerView>> {
+    state.backend()?.peers()
+}
+
+#[tauri::command(async)]
+fn peer_remove(state: State<AppState>, id: String) -> CmdResult<Vec<PeerView>> {
+    state.backend()?.peer_remove(&id)
+}
+
+#[tauri::command(async)]
+fn device(state: State<AppState>) -> CmdResult<DeviceView> {
+    state.backend()?.device()
+}
+
+#[tauri::command(async)]
+fn set_device_name(state: State<AppState>, name: String) -> CmdResult<DeviceView> {
+    state.backend()?.set_device_name(&name)
+}
+
+#[tauri::command]
+async fn invite_start(state: State<'_, AppState>) -> CmdResult<InviteView> {
+    state.backend()?.invite_start().await
+}
+
+#[tauri::command(async)]
+fn invite_cancel(state: State<AppState>) -> CmdResult<()> {
+    state.backend()?.invite_cancel();
+    Ok(())
+}
+
+#[tauri::command]
+async fn join(state: State<'_, AppState>, text: String) -> CmdResult<PeerView> {
+    state.backend()?.join(&text).await
+}
+
+#[tauri::command]
+async fn sync_now(state: State<'_, AppState>) -> CmdResult<Vec<SyncView>> {
+    state.backend()?.sync_now().await
 }
 
 /// Desktop shares the CLI's database; mobile apps use their sandboxed data directory.
@@ -138,17 +114,49 @@ fn db_path(app: &tauri::App) -> Result<PathBuf, String> {
     Ok(dir.join("orgzr.db"))
 }
 
+#[cfg(target_os = "android")]
+fn default_name() -> String {
+    "Téléphone Android".into()
+}
+
+#[cfg(not(target_os = "android"))]
+fn default_name() -> String {
+    gethostname::gethostname().to_string_lossy().into_owned()
+}
+
+fn emit(app: &AppHandle, event: AppEvent) {
+    let sent = match event {
+        AppEvent::Paired { name } => app.emit("paired", serde_json::json!({ "name": name })),
+        AppEvent::DataChanged => app.emit("data_changed", ()),
+    };
+    if let Err(e) = sent {
+        eprintln!("orgzr: {e}");
+    }
+}
+
+fn start_backend(app: &tauri::App) -> Result<Backend, AppError> {
+    let path = db_path(app).map_err(|e| {
+        eprintln!("orgzr: {e}");
+        AppError::new("database")
+    })?;
+    let handle = app.handle().clone();
+    tauri::async_runtime::block_on(Backend::start(
+        &path,
+        &default_name(),
+        Reach::Internet,
+        Options::default(),
+        move |event| emit(&handle, event),
+    ))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let core = db_path(app)
-                .and_then(|path| Core::open_app(path).map_err(|e| e.to_string()))
-                .map(Mutex::new);
-            if let Err(e) = &core {
-                eprintln!("orgzr: {e}");
-            }
-            app.manage(AppState(core));
+            #[cfg(mobile)]
+            app.handle().plugin(tauri_plugin_barcode_scanner::init())?;
+            let backend = start_backend(app);
+            app.manage(AppState(backend));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -158,6 +166,14 @@ pub fn run() {
             shop_remove,
             shop_clear_checked,
             shop_from_latest_plan,
+            peers,
+            peer_remove,
+            device,
+            set_device_name,
+            invite_start,
+            invite_cancel,
+            join,
+            sync_now,
         ])
         .run(tauri::generate_context!())
         .expect("error while running orgzr");
