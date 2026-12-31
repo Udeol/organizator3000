@@ -37,7 +37,8 @@ then press one button to sync. This is the first version used for real by the ho
 - On Android, `tao` already installs the JNI context iroh needs (`ndk_glue.rs`). The app must not install it a
   second time.
 - What stays from `sync-network.md`: AC-1 to AC-6 (key file, core storage), AC-24, AC-25 and AC-28 (`name`,
-  `peer remove`). Every other criterion there is replaced by this spec, and its test removed or rewritten.
+  `peer remove`). Every other criterion there is replaced by this spec, and its test removed or rewritten, `tests/hardening.rs` included. The kept tests are renamed `sn_ac_<n>_...`, so that
+  a number always means a criterion of this spec.
 
 ## Lots
 
@@ -53,7 +54,8 @@ Async, on `tokio` (iroh needs it; Tauri already runs it). The core is locked onl
 reading and writing peers, never while waiting for the network.
 
 ```rust
-pub type SharedCore = Arc<Mutex<Core>>;
+pub type SharedCore = Arc<std::sync::Mutex<Core>>;
+pub use iroh::EndpointAddr;
 
 pub enum Reach {
     /// iroh with n0's address lookup and public relays.
@@ -75,16 +77,17 @@ pub struct Options {
 pub struct Node { /* private */ }
 impl Node {
     pub async fn start(core: SharedCore, id: &Identity, reach: Reach, options: Options) -> Result<Node, NetError>;
-    /// Where this device can be reached now.
+    /// Where this device can be reached now. With `Loopback`, holds `127.0.0.1:<port>` as soon as `start` returns.
     pub fn addr(&self) -> EndpointAddr;
     /// Opens pairing and returns what the QR code carries. Replaces any previous invite.
     pub async fn invite(&self) -> Result<Invite, NetError>;
     pub fn cancel_invite(&self);
     pub async fn join(&self, invite: &Invite) -> Result<TrustedPeer, NetError>;
-    /// `addr` is only needed with `Reach::Loopback`. `plugs` empty means all plugs.
+    /// `plugs` empty means all plugs. `addr` is for `Reach::Loopback`, which looks nothing up: without it, the
+    /// node uses the address of a device it paired with since it started, else fails with `Unreachable`.
     pub async fn sync_with(&self, peer: Id, addr: Option<SocketAddr>, plugs: &[&str],
                            strategies: BTreeMap<String, Strategy>) -> Result<SessionReport, NetError>;
-    /// Next connection served to its end. Several may run at once: `serve` spawns one task per connection.
+    /// Accepts connections until the future is dropped; one task per connection. Never returns by itself.
     pub async fn serve(&self, on_event: impl Fn(Event) + Send + Sync + 'static);
 }
 
@@ -93,6 +96,11 @@ pub enum Event { Paired(TrustedPeer), Synced(SessionReport), Failed(NetError) }
 /// `Display` writes the QR text, `FromStr` reads it.
 pub struct Invite { /* addr: EndpointAddr, secret: [u8; 16], expires_at: i64 (ms) */ }
 ```
+
+`Node` is `Send + Sync`, and so are its futures `Send`: `serve`, `sync_with`, `invite` and `join` can run at the
+same time on one `Arc<Node>`. `Node::start` needs no network: offline, it succeeds. `Identity::generate`,
+`load_or_create`, `public_key` stay; the key file holds the 32 bytes of the iroh `SecretKey`, `public_key` is the
+endpoint id. `SessionReport { peer, merge }` stays.
 
 `NetError` keeps `Io`, `Timeout`, `KeyFile`, `UntrustedPeer`, `MessageTooLarge`, `Protocol`, `Remote`, `Core`.
 It gains `Unreachable` (no connection within `connect_timeout`), `InvalidInvite` (text that is not an invite),
@@ -112,13 +120,15 @@ the OS. The expiry is checked by the inviting device, so it is not in the text.
 2. The calling side opens one bidirectional stream. One request, one answer, then the caller closes.
 3. A message is a 4-byte big-endian length, then that many bytes: the gzip of a JSON object. A first message
    above 64 KiB from a key that is not a trusted peer, a length above 64 MiB, or more than 64 MiB once
-   decompressed is refused with `MessageTooLarge`. Decompression stops at the limit.
+   decompressed is refused with `MessageTooLarge`. The 64 KiB limit also holds for both sizes. Decompression
+   stops at the limit.
 4. Messages (`type` field, snake_case):
    - request `{"type":"pair","secret":"<hex>","device_id":"<uuid>","name":"<name>"}`,
      answer `{"type":"paired","device_id":"<uuid>","name":"<name>"}`;
    - request `{"type":"sync","device_id":"<uuid>","snapshot":<Snapshot>}`, answer
      `{"type":"synced","snapshot":<Snapshot>}`;
    - answer `{"type":"error","reason":"untrusted"|"invite"|"protocol"|"too_large"|"internal"}`.
+     The caller returns, in that order: `UntrustedPeer`, `InviteRefused`, `Protocol`, `MessageTooLarge`, `Remote`.
 5. Pairing: the caller dials the key in the invite, so it knows whom it talks to before it sends the secret.
    The inviter compares the secret in constant time, consumes the invite, stores the caller with the key proven
    by TLS, then answers. The caller stores the inviter on `paired`. A wrong secret does not consume the invite.
@@ -139,7 +149,8 @@ orgzr sync with <peer> [--loopback <ip:port>] [-p plugs] [-s strategy]...
 
 `peer listen`, `peer pair`, `--listen`, `--addr` and `--no-mdns` are removed. With `--loopback`, `sync serve`
 prints `Listening on <ip:port>`. `Paired with <name>.` and `Synced with <name>.` stay as they are. All four are
-write commands. A failed connection from a stranger is printed on stderr and the command keeps waiting.
+write commands. `peer join` with a text that is not an invite prints `Error: not an orgzr invite`. A failed
+connection from a stranger is printed on stderr and the command keeps waiting.
 
 ### IF-5: App screens
 
@@ -155,8 +166,13 @@ sync button and an access to Appareils. The sync button shows one of:
 | no paired device | button opens Appareils |
 | running | `Synchronisation…`, button disabled, list still usable |
 | all reached | `À jour avec <noms>` |
+| a device refused (it removed this one) | `<nom> ne reconnaît plus cet appareil. Le retirer ici, puis appairer à nouveau.` |
+| any other error | `<nom> : ` then the message of the error code |
 | some not reached | `<nom> injoignable. Ouvrir l'application sur cet appareil et vérifier sa connexion.` |
 | a plug skipped for its version | `Versions différentes : mettre à jour l'application sur les deux appareils.` |
+
+One line per device that needs an action, in the order of the pairing dates; then, if any, one line
+`À jour avec <noms>` for the others, names separated by commas.
 
 **Appareils**: this device's name (editable), the paired devices (name, pairing date, remove with a
 confirmation), and two ways to pair:
@@ -171,10 +187,52 @@ Default device name: the hostname on macOS (5b rule), `Téléphone Android` on A
 
 ### IF-6: App commands and events
 
-`peers`, `peer_remove(id)`, `device_name`, `set_device_name(name)`, `invite_start` → `{ svg, text, expires_at }`,
-`invite_cancel`, `join(text)`, `sync_now` → one outcome per peer. Events: `paired { name }`, and
-`data_changed` after any merge, which makes the open screen reload its list. `sync_now` calls the peers one
-after the other. The app serves from launch to exit.
+| Command | Answer |
+|---|---|
+| `peers` | `[{ id, name, paired_at }]`, oldest pairing first |
+| `peer_remove(id)` | the new `peers` |
+| `device` | `{ name, sync_error }`: `sync_error` is null, or the code that says why sync is off |
+| `set_device_name(name)` | the new `device` |
+| `invite_start` | `{ svg, text, expires_at }` |
+| `invite_cancel` | nothing |
+| `join(text)` | `{ id, name, paired_at }` |
+| `sync_now` | `[{ id, name, status }]`, `status` being `ok`, `version_skipped` or an error code |
+
+Dates are milliseconds since 1970. Events: `paired { name }`, and `data_changed` after any merge, which makes the
+open screen reload its list. `sync_now` calls the peers one after the other. The app serves from launch to exit.
+
+A command fails with `{ code }`. `orgzr_app_lib::error_code(&NetError) -> &'static str` gives the variant's name in
+snake_case (`key_file`, `invite_refused`...). The other codes: `database`, `invalid_name`, `invalid_id`, `no_plan`.
+The key file error comes from `device`; `invite_start`, `join` and `sync_now` then fail with the same code.
+
+The commands are thin: all of them, shopping ones included, call one method of the same name on a public type
+without any Tauri type, which the Rust tests drive:
+
+```rust
+pub enum AppEvent { Paired { name: String }, DataChanged }
+impl Backend {
+    /// Fails only if the database cannot be opened. An unreadable key file turns sync off, nothing else.
+    pub async fn start(db: &Path, default_name: &str, reach: Reach, options: Options,
+                       on_event: impl Fn(AppEvent) + Send + Sync + 'static) -> Result<Backend, AppError>;
+}
+/// `code()` gives the code above.
+pub struct AppError { /* private */ }
+```
+
+The screen logic is in `ui/logic.js`, an ES module that never touches the DOM; `ui/app.js` draws its state.
+
+```js
+export function pickLanguage(tag);                      // "fr" or "en"
+export function translate(texts, key, params);          // "{name}" in a text is replaced by params.name
+export function createApp({ invoke, listen, confirm }); // confirm(key, params) -> Promise<boolean>
+// app.state: { screen: "list"|"devices"|"invite"|"join", items, peers, device, invite, syncing,
+//              messages: [{ key, params }] }
+// app.onChange(callback); all actions are async: start, pressSync, add(text), check(id, checked), remove(id),
+// clearChecked, addFromPlan, open(screen), removePeer(id), setName(name), join(text)
+```
+
+Text keys: `error.<code>` for each code. The UI names its keys only as literals: `t("key")`, `key: "key"` in
+`logic.js` and `data-i18n="key"` in `index.html`; `error.` plus a code is the only computed key.
 
 QR code drawn by the `qrcode` crate as SVG. Scanning by `tauri-plugin-barcode-scanner`, compiled and allowed on
 mobile only.
@@ -219,7 +277,8 @@ Sync (`crates/orgzr-net/tests/acceptance_sync.rs`)
   database is unchanged.
 - AC-13: given 2000 tasks with 1 kB notes on one side, when they sync, then both converge.
 - AC-14: given an announced length above 64 MiB, or a gzip body that expands above 64 MiB, then A refuses with
-  `MessageTooLarge` and its database is unchanged. Given an untrusted caller, the limit is 64 KiB.
+  `MessageTooLarge` (`Failed` event on A, `too_large` for the caller) and its database is unchanged. Given an
+  untrusted caller, the limit is 64 KiB.
 - AC-15: given a `hello_timeout` of 200 ms and a caller that sends nothing, or one byte every 150 ms, then A
   reports `Failed(Timeout)` within 2 s. Meanwhile B can sync with A.
 - AC-16: given an `idle_timeout` of 200 ms and a serving side that stops after receiving the request, then
@@ -228,7 +287,8 @@ Sync (`crates/orgzr-net/tests/acceptance_sync.rs`)
   `Unreachable` within 2 s.
 - AC-18: given two paired devices that call `sync_with` on each other at the same time, then both calls succeed
   and both converge after at most one more sync.
-- AC-19: given an item added on the caller's side while its session waits for the answer, then adding returns
+- AC-19: given an item added on the caller's side once the other device has received the whole request and not
+  answered yet, then adding returns
   before the session ends, and the item reaches the other device at the next sync.
 - AC-20: given a task title edited on both sides, when the caller syncs with `Prefer(<caller id>)`, then both
   hold the caller's title, even when the other edit is more recent.
@@ -239,14 +299,14 @@ CLI (`crates/orgzr-cli/tests/acceptance_cli.rs`)
 - AC-22: given that pairing and one `shop add` on each side, when `sync serve --loopback` and
   `sync with <name> --loopback <printed address>` run, then both exit 0 with `Synced with`, and `shop list`
   prints the same items on both.
-- AC-23: when `peer join hello` runs, then it exits 1 with an `Error:` line that says the text is not an
-  invite.
+- AC-23: when `peer join hello` runs, then it exits 1 with `Error: not an orgzr invite`.
 - AC-24: given the app lock held on the database, when `peer invite`, `peer join`, `sync serve` or `sync with`
   runs, then it exits 1 with `this command writes; close the app first`.
 - AC-25: when `sync with <peer> -p nosuchplug` runs, then it exits 1 with `unknown plug: nosuchplug` without
   connecting.
 
-App (screen logic tested with a fake `invoke`; commands tested in Rust with `Reach::Loopback`)
+App (`crates/orgzr-app/tests/acceptance_ui.test.mjs`, run with `node --test`, no npm dependency, with a fake
+`invoke`; `crates/orgzr-app/tests/acceptance_backend.rs`, with `Reach::Loopback`)
 - AC-26: given no paired device, when the sync button is pressed, then Appareils opens and nothing is sent.
 - AC-27: given one reachable and one unreachable device, when syncing, then the first one's data is merged and
   the message names the second one.
@@ -267,7 +327,7 @@ App (screen logic tested with a fake `invoke`; commands tested in Rust with `Rea
   English and English.
 - AC-39: given two devices, when one copies its link and the other pastes it, then they are paired as by QR code.
 
-Builds
+Builds (checked by hand after the build, not in the test suite, since the script runs the suite)
 - AC-36: when `scripts/release.sh` runs on this Mac, then `dist/` holds the `.dmg` and the `.apk`, `apksigner
   verify` accepts the APK, and its merged manifest has `allowBackup="false"`.
 
@@ -321,6 +381,7 @@ Checked by hand on the user's Mac and phone, with the steps written in the lot 3
 - OT-3: the macOS Local Network prompt, accepted and refused. The user is warned before the first launch.
 - OT-4: sync after switching from Wi-Fi to mobile data, and after 10 minutes in the background.
 - OT-5: installing the `.apk` over a previous one keeps the data.
+- OT-7: the language on macOS and Android: the web view may not report the system language as is.
 - OT-6: the look of the screens, against `docs/design.md`.
 
 ## Open questions
