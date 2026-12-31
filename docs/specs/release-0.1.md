@@ -1,10 +1,10 @@
 # Spec: release-0.1
 
-Status: draft (2026-12-30)
+Status: draft (2026-12-31), waiting for approval
 
 ## Goal
 
-The shopping list, shared between a Mac and an Android phone, on any network. Pair once by scanning a QR code,
+The shopping list, shared between a Mac and an Android phone, on any network. Pair once, by QR code or by link,
 then press one button to sync. This is the first version used for real by the household.
 
 ## Non-goals
@@ -12,7 +12,8 @@ then press one button to sync. This is the first version used for real by the ho
 - NG-1: No meals or tasks screens. They stay in the CLI; their data syncs too.
 - NG-2: No sync while the app is closed or in the background. Both apps must be open.
 - NG-3: No sync without internet access, even with both devices on the same Wi-Fi (D-4).
-- NG-4: No iOS, Windows or Linux build. No app store, no notarization, no automatic update.
+- NG-4: No iOS, Windows or Linux build. The code stays free of macOS-only parts, so that one can be added.
+  No app store, no notarization, no automatic update.
 - NG-5: No choice of strategy in the app: it always merges. The CLI keeps `-s`.
 - NG-6: No change to the merge engine (`crates/orgzr-core/src/sync.rs`).
 - NG-7: No OS keychain or Android Keystore: the key stays in a file.
@@ -41,7 +42,7 @@ then press one button to sync. This is the first version used for real by the ho
 ## Lots
 
 1. Transport: `orgzr-net` and the CLI (AC-1 to AC-25).
-2. App: screens and commands (AC-26 to AC-35). Starts once `docs/design.md` is approved.
+2. App: screens and commands (AC-26 to AC-35, AC-37 to AC-39). Starts once `docs/design.md` is approved.
 3. Builds and test on the real devices (AC-36, OT-1 to OT-6).
 
 ## Data and interfaces
@@ -142,7 +143,9 @@ write commands. A failed connection from a stranger is printed on stderr and the
 
 ### IF-5: App screens
 
-Text in French (D-6). All French strings live in one file of `ui/`; Rust returns error codes, not sentences.
+Texts in French and English (D-6): `ui/i18n/fr.json` and `ui/i18n/en.json`, same keys. The app follows the
+system language: French if it is French, else English. No setting. Dates and numbers follow the same language.
+Rust returns error codes, never sentences. The texts below are the French ones.
 
 **Courses** (opening screen): the list as today (add, check, remove, clear checked, add from the plan), plus a
 sync button and an access to Appareils. The sync button shows one of:
@@ -156,16 +159,19 @@ sync button and an access to Appareils. The sync button shows one of:
 | a plug skipped for its version | `Versions différentes : mettre à jour l'application sur les deux appareils.` |
 
 **Appareils**: this device's name (editable), the paired devices (name, pairing date, remove with a
-confirmation), `Afficher un QR code`, and `Scanner un QR code` on Android only.
+confirmation), and two ways to pair:
+- `Ajouter un appareil` opens the QR code screen;
+- `Rejoindre un appareil` opens the camera on Android, with `Coller un lien` below; on a computer, only the
+  field to paste the link.
 
-**QR code**: the code, the time left, `Annuler`. Closing the screen cancels the invite. Once paired, both
-devices show `Appairé avec <nom>` and run a first sync, started by the device that scanned.
+**QR code**: the code, `Copier le lien` (the same invite text), the time left, `Annuler`. Closing the screen cancels the invite. Once paired, both
+devices show `Appairé avec <nom>` and run a first sync, started by the device that joined.
 
 Default device name: the hostname on macOS (5b rule), `Téléphone Android` on Android.
 
 ### IF-6: App commands and events
 
-`peers`, `peer_remove(id)`, `device_name`, `set_device_name(name)`, `invite_start` → `{ svg, expires_at }`,
+`peers`, `peer_remove(id)`, `device_name`, `set_device_name(name)`, `invite_start` → `{ svg, text, expires_at }`,
 `invite_cancel`, `join(text)`, `sync_now` → one outcome per peer. Events: `paired { name }`, and
 `data_changed` after any merge, which makes the open screen reload its list. `sync_now` calls the peers one
 after the other. The app serves from launch to exit.
@@ -246,16 +252,20 @@ App (screen logic tested with a fake `invoke`; commands tested in Rust with `Rea
   the message names the second one.
 - AC-28: given a sync running, then the button is disabled and an item can be added and checked.
 - AC-29: given the list open on A, when B syncs with A, then A's list shows B's items without any action on A.
-- AC-30: when `invite_start` runs, then it returns an SVG and an expiry 5 min ahead; when the QR screen closes,
+- AC-30: when `invite_start` runs, then it returns an SVG, the invite text and an expiry 5 min ahead; when the QR screen closes,
   then joining with that invite is refused.
-- AC-31: when `join` receives the text of any other QR code, then the message is
-  `Ce QR code ne vient pas d'orgzr.` and nothing is stored.
+- AC-31: when `join` receives any other text, scanned or pasted, then the message is
+  `Ce code ne vient pas d'orgzr.` and nothing is stored. Spaces and line breaks around a valid text are ignored.
 - AC-32: when a device is removed, then it leaves the list after a confirmation, and its next sync is refused.
-- AC-33: when the device name is set to an empty or 64-byte text, then a French message says why and the old
+- AC-33: when the device name is set to an empty or 64-byte text, then a message says why and the old
   name stays.
 - AC-34: given an unreadable key file, when the app starts, then the shopping list works and Appareils says
   that sync is off and why.
-- AC-35: every `NetError` variant has a French message, and none shows the Rust text.
+- AC-35: every `NetError` variant has a message in both languages, and none shows the Rust text.
+- AC-37: `fr.json` and `en.json` have the same keys, none empty, and every key used by the UI exists.
+- AC-38: given a system language of `fr-FR`, `fr-CA`, `en-US` and `de-DE`, then the app shows French, French,
+  English and English.
+- AC-39: given two devices, when one copies its link and the other pastes it, then they are paired as by QR code.
 
 Builds
 - AC-36: when `scripts/release.sh` runs on this Mac, then `dist/` holds the `.dmg` and the `.apk`, `apksigner
@@ -282,18 +292,24 @@ Builds
 - D-1: iroh replaces TCP, Noise and mDNS (user, 2026-12-30: sync must work everywhere). Rejected: keeping both,
   two transports to maintain for one need.
 - D-2: n0's public lookup and relays. They see IP addresses, times and sizes, not the content. Free, hobby use,
-  no guarantee. A self-hosted relay can replace them later without changing the protocol.
-- D-3: whoever scans the QR code is paired, without a second confirmation. The code is shown on purpose, lasts
+  no guarantee. A self-hosted relay can replace them later without changing the protocol. Two devices behind
+  home routers cannot reliably find each other without some server. Bramble has some too: its own meeting server
+  (`relay.bramble.sh`, a Nostr relay) and Cloudflare's relays. Rejected: running ours now, for two devices.
+- D-3: whoever has the QR code or the link is paired, without a second confirmation (user, 2026-12-31). It lasts
   5 minutes, works once, and the paired device's name appears at once. Rejected: comparing a 6-digit code (one
   more step, and the 5b code can be ground by an attacker).
-- D-4: internet needed on both sides in 0.1. Local discovery on Android needs a multicast lock and one more
+- D-4: internet needed on both sides in 0.1 (user, 2026-12-31). Local discovery on Android needs a multicast lock and one more
   dependency. To reconsider if it is missed in real use.
 - D-5: snapshots are compressed, not turned into deltas. Relay trial: 100 kB took 4 s; 100 items are 3.7 kB
   compressed. Deltas wait for a measured need, probably with budgetz.
-- D-6: the app speaks French only, code and CLI stay in English. One strings file keeps a translation possible.
+- D-6: French and English from the start (user, 2026-12-31). Two JSON files and one lookup function, no i18n
+  library: the app has a few dozen short texts.
 - D-7: APK signed with this Mac's Android debug key: no password to manage. If the key is lost, the app must be
   reinstalled, and a sync with the Mac brings the data back. A real key comes before giving the app to others.
-- D-8: any device can show a QR code, only phones can scan. Two phones can therefore pair without the Mac.
+- D-8: any device can invite and any device can join. A phone scans; a computer pastes the link, sent by any
+  means (AirDrop, message, mail). Whoever intercepts it within 5 minutes and uses it first would be paired, but
+  shows up by name on the inviting screen, and the real device is then refused. Rejected for 0.1: a short code
+  to type, which needs a password-authenticated exchange (Bramble does it with CPace); a webcam scanner.
 
 ## Out of scope for tests
 
@@ -309,6 +325,4 @@ Checked by hand on the user's Mac and phone, with the steps written in the lot 3
 
 ## Open questions
 
-- Q-1: French only in the app (D-6)?
-- Q-2: internet needed for 0.1 (D-4)?
-- Q-3: scanning is enough to pair (D-3)?
+(none)

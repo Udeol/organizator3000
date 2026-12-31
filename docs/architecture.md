@@ -234,5 +234,8 @@ deterministic results.
 7. `budgetz`: a full budgeting plug that replaces Firefly III for the household, keeping only
    what is useful. Own data model, no Firefly dependency. High priority, right after 0.1;
    its spec is written while 0.1 is being tested.
-   Needs stated so far (2026-12-30): stay open source; a rule engine that is complete and
-   natural to use (Firefly's is neither); a forecast, which Firefly lacks.
+   Needs stated so far (2026-12-31): stay open source, and two pillars the user misses in Firefly.
+   - Rules: any combination of AND and OR, and regular expressions.
+   - Forecast, as answers to real questions: "given my fixed costs, what is left to live on?",
+     "at this pace, can I afford a night out this month?", "if I buy this, how long until I am
+     back on my feet?".
