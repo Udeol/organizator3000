@@ -513,7 +513,7 @@ test("test_ac51_remove_and_add_from_plan_are_sent_one_at_a_time", async () => {
   remove.calls[0].resolve([]);
   await settle();
   assert.equal(plan.calls.length, 1);
-  plan.calls[0].resolve([item("2", "rice")]);
+  plan.calls[0].resolve({ added: 1, skipped: [], items: [item("2", "rice")] });
   await Promise.all([first, second]);
 });
 
