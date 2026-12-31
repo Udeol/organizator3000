@@ -1,6 +1,7 @@
 //! Shopz plug: the household shopping list.
 
 use orgzr_kit::rows::{self, LookupError, tombstone};
+use orgzr_kit::rusqlite::types::Value;
 use orgzr_kit::rusqlite::{Connection, OptionalExtension, params};
 use orgzr_kit::{Id, Manifest, Migration, Plug, PlugCtx, SyncPolicy, TableSpec, Version, now_ms};
 
@@ -222,13 +223,16 @@ const COLUMNS: &str = "id, name, quantity, checked, source, source_ref";
 
 fn read_item(row: &orgzr_kit::rusqlite::Row) -> orgzr_kit::rusqlite::Result<Item> {
     let source: String = row.get(4)?;
-    let source_ref: Option<Id> = row.get(5)?;
+    // A merged row holds what the peer sent: what only a newer version understands must not
+    // make the list unreadable.
+    let source_ref: Option<String> = row.get(5)?;
+    let checked: Value = row.get(3)?;
     Ok(Item {
         id: row.get(0)?,
         name: row.get(1)?,
         quantity: row.get(2)?,
-        checked: row.get(3)?,
-        source: match (source.as_str(), source_ref) {
+        checked: matches!(checked, Value::Integer(n) if n != 0),
+        source: match (source.as_str(), source_ref.and_then(|id| id.parse().ok())) {
             ("meal_plan", Some(plan)) => Source::MealPlan(plan),
             // Unknown sources (from a newer version) read as manual.
             _ => Source::Manual,
