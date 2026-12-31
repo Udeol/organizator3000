@@ -194,6 +194,7 @@ sync button and an access to Appareils. The sync button shows one of:
 
 One line per device that needs an action, in the order of the pairing dates; then, if any, one line
 `À jour avec <noms>` for the others, names separated by commas.
+A device with a plug skipped for its version counts among those that need an action.
 
 **Appareils**: this device's name (editable), the paired devices (name, pairing date, remove with a
 confirmation), and two ways to pair:
@@ -252,6 +253,10 @@ export function createApp({ invoke, listen, confirm }); // confirm(key, params) 
 // app.onChange(callback); all actions are async: start, pressSync, add(text), check(id, checked), remove(id),
 // clearChecked, addFromPlan, open(screen), removePeer(id), setName(name), join(text)
 ```
+
+A message about one device has its name in `params.name`; for an `error.<code>` key, `app.js` then writes
+`<name> : ` before the text. A command refused by `invoke` rejects with `{ code }`. After `join`, `logic.js` starts
+the first sync.
 
 Text keys: `error.<code>` for each code. The UI names its keys only as literals: `t("key")`, `key: "key"` in
 `logic.js` and `data-i18n="key"` in `index.html`; `error.` plus a code is the only computed key.
