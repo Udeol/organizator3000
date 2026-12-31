@@ -1,4 +1,4 @@
-//! release-0.1 AC-1 to AC-8: pairing by invite, over loopback iroh.
+//! release-0.1 AC-1 to AC-8, AC-40 and AC-43: pairing by invite, over loopback iroh.
 
 mod common;
 
@@ -291,4 +291,122 @@ async fn if3_an_invite_error_answer_is_invite_refused() {
     let e = err_of(joined);
     assert!(matches!(e, NetError::InviteRefused), "{e:?}");
     assert!(b.peers().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_40_a_caller_giving_the_inviter_s_own_id_is_refused_and_the_invite_stays() {
+    let mut a = device("Alice").await;
+    let b = device("Bob").await;
+    let text = invite_text(&a).await;
+    let stranger = raw_endpoint(ALPN, None).await;
+
+    let request = pair_request(&secret_of(&text), a.device_id(), "Copy");
+    let answer = raw_call(&stranger, a.node.addr(), &request).await;
+
+    assert_eq!(answer, error_answer("protocol"));
+    let e = a.failure().await;
+    assert!(matches!(e, NetError::Protocol(_)), "{e:?}");
+    assert!(a.peers().is_empty());
+    join_ok(&b, &text).await;
+    assert_eq!(a.peers().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_40_a_copied_database_cannot_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a_path, copy_path) = (dir.path().join("a.db"), dir.path().join("copy.db"));
+    orgzr_core::Core::open(&a_path)
+        .unwrap()
+        .set_device_name("Alice")
+        .unwrap();
+    std::fs::copy(&a_path, &copy_path).unwrap();
+    let open =
+        |path| std::sync::Arc::new(std::sync::Mutex::new(orgzr_core::Core::open(path).unwrap()));
+    let a = start(open(&a_path), &Identity::generate(), opts()).await;
+    let copy = start(open(&copy_path), &Identity::generate(), opts()).await;
+    assert_eq!(a.device_id(), copy.device_id(), "control");
+
+    let e = err_of(join(&copy, &invite_text(&a).await).await);
+
+    assert!(matches!(e, NetError::Protocol(_)), "{e:?}");
+    assert!(a.peers().is_empty() && copy.peers().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_40_a_joiner_answered_its_own_id_refuses() {
+    let b = device("Bob").await;
+    let inviter = raw_endpoint(ALPN, None).await;
+    let text = encode_invite(&serde_json::json!({
+        "addr": raw_addr(&inviter), "secret": "000102030405060708090a0b0c0d0e0f",
+    }));
+    let own = b.device_id();
+
+    let serve = async {
+        let mut raw = Raw::accept(&inviter).await;
+        raw.recv_json().await;
+        raw.send_json(&serde_json::json!({
+            "type": "paired", "device_id": own.to_string(), "name": "Copy",
+        }))
+        .await;
+        raw.wait_closed().await;
+    };
+    let (_, joined) = tokio::join!(serve, join(&b, &text));
+
+    let e = err_of(joined);
+    assert!(matches!(e, NetError::Protocol(_)), "{e:?}");
+    assert!(b.peers().is_empty());
+}
+
+/// The peer of the `Paired` event, which must arrive within `limit`.
+async fn paired_within(a: &mut Device, limit: Duration) -> orgzr_core::TrustedPeer {
+    tokio::time::timeout(limit, async {
+        loop {
+            if let Event::Paired(peer) = a.event().await {
+                return peer;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no Paired event within {limit:?}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_43_a_pairing_whose_answer_is_refused_is_still_reported() {
+    let mut a = device("Alice").await;
+    let secret = secret_of(&invite_text(&a).await);
+    let stranger = raw_endpoint(ALPN, None).await;
+    let caller_id = Id::new();
+    let request = pair_request(&secret, caller_id, "Raw");
+    let body = gzip(&serde_json::to_vec(&request).unwrap());
+
+    let mut raw = Raw::connect(&stranger, a.node.addr()).await;
+    raw.send_bytes(&(body.len() as u32).to_be_bytes()).await;
+    let (start, last) = body.split_at(body.len() - 1);
+    raw.send_bytes(start).await;
+    raw.recv.stop(0u32.into()).expect("refuse the answer");
+    // The refusal must be there before the request is whole.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    raw.send_bytes(last).await;
+
+    let peer = paired_within(&mut a, Duration::from_secs(5)).await;
+    assert_eq!(peer.device_id, caller_id);
+    assert_eq!(a.peers(), vec![peer]);
+    raw.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_43_a_pairing_is_reported_while_the_caller_stays_connected() {
+    let mut a = device("Alice").await;
+    let secret = secret_of(&invite_text(&a).await);
+    let stranger = raw_endpoint(ALPN, None).await;
+    let caller_id = Id::new();
+
+    let mut raw = Raw::connect(&stranger, a.node.addr()).await;
+    raw.send_json(&pair_request(&secret, caller_id, "Raw"))
+        .await;
+    let peer = paired_within(&mut a, Duration::from_secs(1)).await;
+
+    assert_eq!(peer.device_id, caller_id);
+    assert_eq!(raw.recv_json().await["type"], "paired");
+    raw.close();
 }

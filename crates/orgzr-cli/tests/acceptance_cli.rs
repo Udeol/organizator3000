@@ -1,4 +1,5 @@
-//! The `orgzr` binary: release-0.1 AC-21 to AC-25 (network commands over loopback) and the
+//! The `orgzr` binary: release-0.1 AC-21 to AC-25 and AC-46
+//! (network commands over loopback) and the
 //! sync-network criteria it keeps (`sn_ac_*`).
 
 use std::io::{BufRead, BufReader, Read};
@@ -398,6 +399,29 @@ fn if4_former_commands_and_flags_are_rejected() {
         let out = run(&a, args);
         assert_eq!(out.code, Some(2), "{args:?}: {}{}", out.stdout, out.stderr);
     }
+}
+
+#[test]
+fn ac_46_an_invite_nobody_joins_expires() {
+    let dir = TempDir::new();
+    let a = dir.db("a");
+    let start = Instant::now();
+    let inviter = spawn(&a, &["peer", "invite", "--ttl", "1", "--loopback"]);
+    let out = inviter.finish();
+    let elapsed = start.elapsed();
+
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("orgzr1:"), "{}", out.stdout);
+    assert!(
+        out.stderr.contains("Error: the invite has expired"),
+        "{}",
+        out.stderr
+    );
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "expired early: {elapsed:?}"
+    );
 }
 
 // --- kept from sync-network ---

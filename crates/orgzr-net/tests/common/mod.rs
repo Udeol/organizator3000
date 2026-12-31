@@ -5,11 +5,13 @@
 use std::collections::BTreeMap;
 use std::future::{Future, IntoFuture};
 use std::io::{Read, Write};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -263,6 +265,130 @@ pub fn total(report: &MergeReport) -> PlugReport {
         })
 }
 
+/// `tasks` tasks with 10 kB of random base64 notes each: text that gzip cannot shrink much.
+pub fn add_random_notes(core: &mut Core, tasks: usize) {
+    for n in 0..tasks {
+        let mut bytes = [0u8; 7500];
+        getrandom::fill(&mut bytes).unwrap();
+        core.taskz()
+            .add(NewTask {
+                notes: Some(BASE64.encode(&bytes)),
+                ..NewTask::new(format!("task {n}"))
+            })
+            .unwrap();
+    }
+}
+
+// --- Slow link ---
+//
+// A UDP proxy between a node, on 127.0.0.1, and a hand-made side on [::1]. Two nodes cannot be
+// used: iroh opens a direct path between two IPv4 loopback endpoints within a few kilobytes and
+// leaves the proxy. Across the two address families no direct path exists.
+
+/// Throughput in bytes per second, in each direction.
+pub const LINK_RATE: f64 = 400_000.0;
+
+/// Each direction is limited to `LINK_RATE`, and what exceeds it waits in a queue, never dropped.
+/// Return traffic is mapped by the caller's source port.
+pub struct SlowLink {
+    /// What the caller dials.
+    pub addr: SocketAddr,
+    /// Bytes delivered so far, to show that the traffic did cross the link.
+    pub to_server: Arc<AtomicUsize>,
+    pub to_caller: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for SlowLink {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// One direction of the link: datagrams leave in order, no faster than `LINK_RATE`.
+fn paced<T: Send + 'static>(
+    delivered: Arc<AtomicUsize>,
+    deliver: impl Fn(&[u8], &T) + Send + 'static,
+) -> Sender<(Vec<u8>, T)> {
+    let (queue, waiting) = channel::<(Vec<u8>, T)>();
+    std::thread::spawn(move || {
+        let mut free = Instant::now();
+        for (datagram, to) in waiting {
+            let on_wire = Duration::from_secs_f64(datagram.len() as f64 / LINK_RATE);
+            free = free.max(Instant::now()) + on_wire;
+            std::thread::sleep(free.saturating_duration_since(Instant::now()));
+            delivered.fetch_add(datagram.len(), Ordering::SeqCst);
+            deliver(&datagram, &to);
+        }
+    });
+    queue
+}
+
+/// Calls `on_datagram` for everything `socket` receives, until `stop`.
+fn receive(
+    socket: Arc<UdpSocket>,
+    stop: Arc<AtomicBool>,
+    mut on_datagram: impl FnMut(Vec<u8>, SocketAddr) + Send + 'static,
+) {
+    socket
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    std::thread::spawn(move || {
+        let mut buffer = vec![0u8; 65_536];
+        while !stop.load(Ordering::SeqCst) {
+            if let Ok((len, from)) = socket.recv_from(&mut buffer) {
+                on_datagram(buffer[..len].to_vec(), from);
+            }
+        }
+    });
+}
+
+/// A link to `server`; its caller-facing address is of the other family.
+pub fn slow_link(server: SocketAddr) -> SlowLink {
+    let caller_side = if server.is_ipv4() {
+        "[::1]:0"
+    } else {
+        "127.0.0.1:0"
+    };
+    let front = Arc::new(UdpSocket::bind(caller_side).unwrap());
+    let addr = front.local_addr().unwrap();
+    let (to_server, to_caller) = (Arc::default(), Arc::default());
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let up = paced(Arc::clone(&to_server), |datagram, via: &Arc<UdpSocket>| {
+        let _ = via.send(datagram);
+    });
+    let back = front.clone();
+    let down = paced(
+        Arc::clone(&to_caller),
+        move |datagram, caller: &SocketAddr| {
+            let _ = back.send_to(datagram, caller);
+        },
+    );
+
+    let mut flows: BTreeMap<u16, Arc<UdpSocket>> = BTreeMap::new();
+    let stopping = stop.clone();
+    receive(front, stop.clone(), move |datagram, caller| {
+        let via = flows.entry(caller.port()).or_insert_with(|| {
+            let socket = Arc::new(UdpSocket::bind((server.ip(), 0)).unwrap());
+            socket.connect(server).unwrap();
+            let down = down.clone();
+            receive(socket.clone(), stopping.clone(), move |datagram, _| {
+                let _ = down.send((datagram, caller));
+            });
+            socket
+        });
+        let _ = up.send((datagram, via.clone()));
+    });
+
+    SlowLink {
+        addr,
+        to_server,
+        to_caller,
+        stop,
+    }
+}
+
 // --- Invite text (IF-2) ---
 
 pub fn decode_invite(text: &str) -> Value {
@@ -299,14 +425,31 @@ pub fn gzip(bytes: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+fn parse_body(body: &[u8]) -> Value {
+    let mut json = Vec::new();
+    GzDecoder::new(body)
+        .read_to_end(&mut json)
+        .expect("gzip body");
+    serde_json::from_slice(&json).expect("JSON message")
+}
+
 /// An endpoint on 127.0.0.1 with no relay, no lookup and no port mapping.
 pub async fn raw_endpoint(alpn: &[u8], secret: Option<[u8; 32]>) -> Endpoint {
+    raw_endpoint_on("127.0.0.1:0", alpn, secret).await
+}
+
+/// The same on `[::1]`, for the far side of a `SlowLink`.
+pub async fn raw_endpoint_v6() -> Endpoint {
+    raw_endpoint_on("[::1]:0", ALPN, None).await
+}
+
+async fn raw_endpoint_on(bind: &str, alpn: &[u8], secret: Option<[u8; 32]>) -> Endpoint {
     let mut builder = Endpoint::builder(presets::Minimal)
         .relay_mode(RelayMode::Disabled)
         .portmapper_config(PortmapperConfig::Disabled)
         .alpns(vec![alpn.to_vec()])
         .clear_ip_transports()
-        .bind_addr("127.0.0.1:0")
+        .bind_addr(bind)
         .unwrap();
     if let Some(bytes) = secret {
         builder = builder.secret_key(SecretKey::from_bytes(&bytes));
@@ -372,11 +515,7 @@ impl Raw {
         within(self.recv.read_exact(&mut body))
             .await
             .expect("message body");
-        let mut json = Vec::new();
-        GzDecoder::new(&body[..])
-            .read_to_end(&mut json)
-            .expect("gzip body");
-        serde_json::from_slice(&json).expect("JSON message")
+        parse_body(&body)
     }
 
     /// The caller closes first.
