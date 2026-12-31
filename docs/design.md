@@ -32,7 +32,7 @@ scanners do not read light on dark.
 - System font. 16 px for content, 13 px for headers and secondary text, 40 px for the one key figure of a
   screen. Weights 400 and 500.
 - 20 px side margins. Touch targets are at least 44 px high, even when what is drawn is smaller.
-- Keyboard focus stays visible: a 2 px accent outline.
+- Keyboard focus stays visible: a 2 px accent outline, or a 2 px accent underline for a text field.
 
 ## Screens of 0.1
 

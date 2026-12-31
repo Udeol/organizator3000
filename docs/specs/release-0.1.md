@@ -249,7 +249,7 @@ export function pickLanguage(tag);                      // "fr" or "en"
 export function translate(texts, key, params);          // "{name}" in a text is replaced by params.name
 export function createApp({ invoke, listen, confirm }); // confirm(key, params) -> Promise<boolean>
 // app.state: { screen: "list"|"devices"|"invite"|"join", items, peers, device, invite, syncing,
-//              messages: [{ key, params }] }
+//              synced, joining, messages: [{ key, params }] }
 // app.onChange(callback); all actions are async: start, pressSync, add(text), check(id, checked), remove(id),
 // clearChecked, addFromPlan, back, open(screen), removePeer(id), setName(name), join(text)
 ```
