@@ -3,6 +3,7 @@
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use data_encoding::HEXLOWER_PERMISSIVE;
 use iroh::endpoint::{Connection, Incoming, IncomingAddr, RecvStream, SendStream};
@@ -52,6 +53,10 @@ impl Node {
 
 type OnEvent = dyn Fn(Event) + Send + Sync;
 
+/// How long a refused stranger gets to read why before being dropped: it holds one of the
+/// sessions served at once.
+const STRANGER_LINGER: Duration = Duration::from_secs(1);
+
 async fn session(shared: &Shared, incoming: Incoming, on_event: &OnEvent) {
     if let Err(error) = serve_one(shared, incoming, on_event).await {
         on_event(Event::Failed(error));
@@ -94,13 +99,20 @@ async fn serve_one(
     match handled {
         Ok((frame, event)) => {
             on_event(event);
-            answer(shared, &mut session, &frame).await
+            let linger = shared.options.idle_timeout;
+            answer(shared, &mut session, &frame, linger).await
         }
         Err(error) => {
             if let Some(reason) = session.refusal(&error) {
                 // The refusal is reported here even if the caller never receives it.
                 let frame = wire::pack(&Answer::Error { reason })?;
-                let _ = answer(shared, &mut session, &frame).await;
+                let idle = shared.options.idle_timeout;
+                let linger = if session.trusted {
+                    idle
+                } else {
+                    idle.min(STRANGER_LINGER)
+                };
+                let _ = answer(shared, &mut session, &frame, linger).await;
             }
             Err(error)
         }
@@ -161,11 +173,15 @@ async fn is_trusted(shared: &Shared, key: [u8; 32]) -> Result<bool, NetError> {
         .await
 }
 
-/// The side that sends last waits for the other to close.
-async fn answer(shared: &Shared, session: &mut Session, frame: &[u8]) -> Result<(), NetError> {
-    let idle = shared.options.idle_timeout;
-    wire::send(&mut session.send, frame, idle).await?;
-    let _ = tokio::time::timeout(idle, session.conn.closed()).await;
+/// The side that sends last waits for the other to close, at most `linger`.
+async fn answer(
+    shared: &Shared,
+    session: &mut Session,
+    frame: &[u8],
+    linger: Duration,
+) -> Result<(), NetError> {
+    wire::send(&mut session.send, frame, shared.options.idle_timeout).await?;
+    let _ = tokio::time::timeout(linger, session.conn.closed()).await;
     Ok(())
 }
 
