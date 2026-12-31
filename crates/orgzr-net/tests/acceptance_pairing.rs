@@ -1,246 +1,294 @@
-//! AC-7..AC-10: pairing over loopback TCP.
+//! release-0.1 AC-1 to AC-8: pairing by invite, over loopback iroh.
 
 mod common;
 
-use std::sync::Mutex;
-use std::thread;
+use std::time::Duration;
 
 use common::*;
 use orgzr_core::kit::Id;
-use orgzr_net::{NetError, pair_connect, pair_listen, sync_connect, sync_serve};
+use orgzr_net::{EndpointAddr, Event, Identity, Invite, NetError, Options};
 
-type Seen = Mutex<Option<(String, String, Id)>>;
-
-fn assert_code(code: &str) {
-    assert_eq!(code.len(), 6, "code {code:?}");
-    assert!(code.chars().all(|c| c.is_ascii_digit()), "code {code:?}");
+async fn invite_text(device: &Device) -> String {
+    within(device.node.invite())
+        .await
+        .unwrap_or_else(|e| panic!("invite: {e:?}"))
+        .to_string()
 }
 
-#[test]
-fn ac_7_pairing_both_confirm_same_code_and_peers_stored() {
-    let (mut a, ida) = device();
-    let (mut b, idb) = device();
-    let (a_dev, b_dev) = (a.device_id(), b.device_id());
-    let (listener, addr) = loopback();
-    let (seen_a, seen_b): (Seen, Seen) = (Mutex::new(None), Mutex::new(None));
-    let o = opts();
-
-    let (ra, rb) = thread::scope(|s| {
-        let h = s.spawn(|| {
-            pair_listen(&listener, &mut a, &ida, "Alice", &o, |req| {
-                *seen_a.lock().unwrap() =
-                    Some((req.code.clone(), req.peer_name.clone(), req.peer_id));
-                true
-            })
-        });
-        let rb = pair_connect(addr, &mut b, &idb, "Bob", &o, |req| {
-            *seen_b.lock().unwrap() = Some((req.code.clone(), req.peer_name.clone(), req.peer_id));
-            true
-        });
-        (h.join().unwrap(), rb)
-    });
-    let pa = ra.unwrap_or_else(|e| panic!("listener: {e:?}"));
-    let pb = rb.unwrap_or_else(|e| panic!("connector: {e:?}"));
-
-    let req_a = seen_a.lock().unwrap().clone().expect("listener callback");
-    let req_b = seen_b.lock().unwrap().clone().expect("connector callback");
-    assert_code(&req_a.0);
-    assert_eq!(req_a.0, req_b.0);
-    assert_eq!((req_a.1.as_str(), req_a.2), ("Bob", b_dev));
-    assert_eq!((req_b.1.as_str(), req_b.2), ("Alice", a_dev));
-
-    assert_eq!(pa.device_id, b_dev);
-    assert_eq!(pb.device_id, a_dev);
-    let peers_a = a.trusted_peers().unwrap();
-    let peers_b = b.trusted_peers().unwrap();
-    assert_eq!(peers_a.len(), 1);
-    assert_eq!(peers_b.len(), 1);
-    assert_eq!(peers_a[0].device_id, b_dev);
-    assert_eq!(peers_a[0].name, "Bob");
-    assert_eq!(peers_a[0].public_key, idb.public_key());
-    assert_eq!(peers_b[0].device_id, a_dev);
-    assert_eq!(peers_b[0].name, "Alice");
-    assert_eq!(peers_b[0].public_key, ida.public_key());
+fn parse(text: &str) -> Invite {
+    text.parse()
+        .unwrap_or_else(|e: NetError| panic!("parse {text:?}: {e:?}"))
 }
 
-fn rejected(listener_says: bool, connector_says: bool) {
-    let (mut a, ida) = device();
-    let (mut b, idb) = device();
-    let (listener, addr) = loopback();
-    let o = opts();
-    let (ra, rb) = thread::scope(|s| {
-        let h = s.spawn(|| pair_listen(&listener, &mut a, &ida, "Alice", &o, |_| listener_says));
-        let rb = pair_connect(addr, &mut b, &idb, "Bob", &o, |_| connector_says);
-        (h.join().unwrap(), rb)
-    });
-    assert!(matches!(err_of(ra), NetError::PairingRejected));
-    assert!(matches!(err_of(rb), NetError::PairingRejected));
-    assert!(a.trusted_peers().unwrap().is_empty());
-    assert!(b.trusted_peers().unwrap().is_empty());
+async fn join(device: &Device, text: &str) -> Result<orgzr_core::TrustedPeer, NetError> {
+    within(device.node.join(&parse(text))).await
 }
 
-#[test]
-fn ac_8_pairing_rejected_by_connector() {
-    rejected(true, false);
+async fn join_ok(device: &Device, text: &str) -> orgzr_core::TrustedPeer {
+    join(device, text)
+        .await
+        .unwrap_or_else(|e| panic!("join: {e:?}"))
 }
 
-#[test]
-fn ac_8_pairing_rejected_by_listener() {
-    rejected(false, true);
+async fn assert_refused(device: &Device, text: &str) {
+    let e = err_of(join(device, text).await);
+    assert!(matches!(e, NetError::InviteRefused), "{e:?}");
 }
 
-#[test]
-fn ac_9_sync_client_on_pairing_listener_is_wrong_mode() {
-    let ((mut a, ida), (mut b, idb)) = paired();
-    let a_dev = a.device_id();
-    let (listener, addr) = loopback();
-    let o = opts();
-    let (ra, rb) = thread::scope(|s| {
-        let h = s.spawn(|| pair_listen(&listener, &mut a, &ida, "Alice", &o, |_| true));
-        let rb = sync_connect(addr, &mut b, &idb, a_dev, &[], all_merge(), &o);
-        (h.join().unwrap(), rb)
-    });
-    assert!(matches!(err_of(ra), NetError::WrongMode), "listener");
-    assert!(matches!(err_of(rb), NetError::WrongMode), "client");
-}
-
-#[test]
-fn ac_9_pair_client_on_sync_listener_is_wrong_mode() {
-    let ((mut a, ida), (mut b, idb)) = paired();
-    let (listener, addr) = loopback();
-    let o = opts();
-    let (ra, rb) = thread::scope(|s| {
-        let h = s.spawn(|| sync_serve(&listener, &mut a, &ida, &o));
-        let rb = pair_connect(addr, &mut b, &idb, "Bob", &o, |_| true);
-        (h.join().unwrap(), rb)
-    });
-    assert!(matches!(err_of(ra), NetError::WrongMode), "listener");
-    assert!(matches!(err_of(rb), NetError::WrongMode), "client");
-}
-
-fn expect_incompatible(e: NetError) {
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_1_join_stores_each_side_and_reports_paired() {
+    let mut a = device("Alice").await;
+    let b = device("Bob").await;
     assert!(
-        matches!(e, NetError::IncompatibleProtocol { ours: 1, theirs: 2 }),
-        "got {e:?}"
+        a.node
+            .addr()
+            .ip_addrs()
+            .any(|s| s.ip().is_loopback() && s.port() != 0),
+        "a loopback address as soon as start returns"
     );
+    assert_eq!(*a.node.addr().id.as_bytes(), a.key);
+
+    let text = invite_text(&a).await;
+    let value = decode_invite(&text);
+    let addr: EndpointAddr = serde_json::from_value(value["addr"].clone()).expect("addr");
+    assert_eq!(*addr.id.as_bytes(), a.key);
+    let secret = value["secret"].as_str().expect("secret");
+    assert_eq!(secret.len(), 32, "{secret}");
+    assert!(secret.chars().all(|c| c.is_ascii_hexdigit()), "{secret}");
+
+    let returned = join_ok(&b, &parse(&text).to_string()).await;
+    let paired = match a.event().await {
+        Event::Paired(peer) => peer,
+        Event::Failed(e) => panic!("Failed: {e:?}"),
+        Event::Synced(_) => panic!("expected Paired, got Synced"),
+    };
+
+    let (peers_a, peers_b) = (a.peers(), b.peers());
+    assert_eq!((peers_a.len(), peers_b.len()), (1, 1));
+    assert_eq!(
+        (
+            peers_a[0].device_id,
+            peers_a[0].name.as_str(),
+            peers_a[0].public_key
+        ),
+        (b.device_id(), "Bob", b.key)
+    );
+    assert_eq!(
+        (
+            peers_b[0].device_id,
+            peers_b[0].name.as_str(),
+            peers_b[0].public_key
+        ),
+        (a.device_id(), "Alice", a.key)
+    );
+    assert_eq!(paired, peers_a[0]);
+    assert_eq!(returned, peers_b[0]);
 }
 
-#[test]
-fn ac_10_raw_initiator_proto_2_on_pairing_listener() {
-    let (mut a, ida) = device();
-    let (listener, addr) = loopback();
-    let o = opts();
-    let keys = raw_keys();
-    let result = thread::scope(|s| {
-        let h = s.spawn(|| pair_listen(&listener, &mut a, &ida, "Alice", &o, |_| true));
-        let mut raw = Raw::connect(addr, &keys);
-        raw.hello(2, "pair", Id::new(), "Raw");
-        let reply = raw.recv().unwrap();
-        assert_eq!(reply["type"], "error");
-        assert_eq!(reply["reason"], "incompatible");
-        h.join().unwrap()
-    });
-    expect_incompatible(err_of(result));
-    assert!(a.trusted_peers().unwrap().is_empty());
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_2_a_used_invite_is_refused() {
+    let a = device("Alice").await;
+    let b = device("Bob").await;
+    let c = device("Carol").await;
+    let text = invite_text(&a).await;
+    join_ok(&b, &text).await;
+
+    assert_refused(&c, &text).await;
+    let peers = a.peers();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].device_id, b.device_id());
+    assert!(c.peers().is_empty());
 }
 
-#[test]
-fn ac_10_raw_initiator_proto_2_on_sync_listener() {
-    let (mut a, ida) = device();
-    let (listener, addr) = loopback();
-    let o = opts();
-    let keys = raw_keys();
-    let before = state(&a);
-    let result = thread::scope(|s| {
-        let h = s.spawn(|| sync_serve(&listener, &mut a, &ida, &o));
-        let mut raw = Raw::connect(addr, &keys);
-        raw.hello(2, "sync", Id::new(), "Raw");
-        let reply = raw.recv().unwrap();
-        assert_eq!(reply["type"], "error");
-        assert_eq!(reply["reason"], "incompatible");
-        h.join().unwrap()
-    });
-    expect_incompatible(err_of(result));
-    assert_eq!(state(&a), before);
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_3_an_expired_invite_is_refused() {
+    let a = device_with(
+        "Alice",
+        Options {
+            invite_ttl: Duration::from_millis(200),
+            ..opts()
+        },
+    )
+    .await;
+    let b = device("Bob").await;
+    let text = invite_text(&a).await;
+    // The passage of the lifetime is what is tested: there is no signal to wait for.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    assert_refused(&b, &text).await;
+    assert!(a.peers().is_empty() && b.peers().is_empty());
 }
 
-#[test]
-fn ac_10_raw_responder_proto_2_for_pairing_client() {
-    let (mut b, idb) = device();
-    let (listener, addr) = loopback();
-    let o = opts();
-    let keys = raw_keys();
-    let result = thread::scope(|s| {
-        let h = s.spawn(|| pair_connect(addr, &mut b, &idb, "Bob", &o, |_| true));
-        let mut raw = Raw::accept(&listener, &keys);
-        let hello = raw.recv().unwrap();
-        assert_eq!(hello["type"], "hello");
-        assert_eq!(hello["proto"], 1);
-        assert_eq!(hello["mode"], "pair");
-        raw.hello(2, "pair", Id::new(), "Raw");
-        h.join().unwrap()
-    });
-    expect_incompatible(err_of(result));
-    assert!(b.trusted_peers().unwrap().is_empty());
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_3_a_cancelled_invite_is_refused() {
+    let a = device("Alice").await;
+    let b = device("Bob").await;
+    let text = invite_text(&a).await;
+    a.node.cancel_invite();
+
+    assert_refused(&b, &text).await;
+    assert!(a.peers().is_empty() && b.peers().is_empty());
 }
 
-/// Runs a pairing listener against a raw client whose hello carries `name`.
-/// Returns the listener result, the raw reply (if any), whether `confirm` ran, and the
-/// listener's trusted peers.
-fn pair_with_raw_name(
-    name: &str,
-) -> (
-    Result<orgzr_core::TrustedPeer, NetError>,
-    Option<serde_json::Value>,
-    bool,
-    usize,
-) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let (mut a, ida) = device();
-    let (listener, addr) = loopback();
-    let o = opts();
-    let keys = raw_keys();
-    let called = AtomicBool::new(false);
-    let (result, reply) = thread::scope(|s| {
-        let h = s.spawn(|| {
-            pair_listen(&listener, &mut a, &ida, "Alice", &o, |_| {
-                called.store(true, Ordering::SeqCst);
-                false
-            })
-        });
-        let mut raw = Raw::connect(addr, &keys);
-        raw.hello(1, "pair", Id::new(), name);
-        let reply = raw.recv().ok();
-        (h.join().unwrap(), reply)
-    });
-    let n = a.trusted_peers().unwrap().len();
-    (result, reply, called.load(Ordering::SeqCst), n)
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_3_a_replaced_invite_is_refused_and_the_new_one_works() {
+    let a = device("Alice").await;
+    let b = device("Bob").await;
+    let first = invite_text(&a).await;
+    let second = invite_text(&a).await;
+    assert_ne!(secret_of(&first), secret_of(&second));
+
+    assert_refused(&b, &first).await;
+    assert!(a.peers().is_empty() && b.peers().is_empty());
+    join_ok(&b, &second).await;
+    assert_eq!(a.peers().len(), 1);
 }
 
-#[test]
-fn ac_30_invalid_peer_names_are_refused_with_protocol_error() {
-    for name in [
-        "a".repeat(64),
-        String::new(),
-        "   ".to_string(),
-        "a\u{7}b".to_string(),
-    ] {
-        let (result, reply, called, stored) = pair_with_raw_name(&name);
-        let reply = reply.unwrap_or_else(|| panic!("no reply for {name:?}"));
-        assert_eq!(reply["type"], "error", "{name:?}: {reply}");
-        assert_eq!(reply["reason"], "protocol", "{name:?}: {reply}");
-        assert!(matches!(err_of(result), NetError::Protocol(_)), "{name:?}");
-        assert!(!called, "confirm must not be called for {name:?}");
-        assert_eq!(stored, 0, "{name:?}");
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_4_a_wrong_secret_does_not_consume_the_invite() {
+    let a = device("Alice").await;
+    let b = device("Bob").await;
+    let text = invite_text(&a).await;
+    let wrong = wrong_secret(&secret_of(&text));
+
+    // By hand, to see the wire answer.
+    let stranger = raw_endpoint(ALPN, None).await;
+    let answer = raw_call(
+        &stranger,
+        a.node.addr(),
+        &pair_request(&wrong, Id::new(), "Mallory"),
+    )
+    .await;
+    assert_eq!(answer, error_answer("invite"));
+    // Through `join`, with the same invite altered.
+    let mut forged = decode_invite(&text);
+    forged["secret"] = wrong.into();
+    assert_refused(&b, &encode_invite(&forged)).await;
+    assert!(a.peers().is_empty() && b.peers().is_empty());
+
+    join_ok(&b, &text).await;
+    let peers = a.peers();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].device_id, b.device_id());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_5_texts_that_are_not_invites_are_invalid() {
+    let a = device("Alice").await;
+    let valid = invite_text(&a).await;
+    assert!(valid.starts_with("orgzr1:"), "control: {valid:?}");
+    assert!(valid.parse::<Invite>().is_ok(), "control: {valid}");
+    let cut = valid[..valid.len() - 10].to_string();
+
+    for text in ["", "hello", "orgzr1:", "orgzr1:@@", cut.as_str()] {
+        let e = err_of(text.parse::<Invite>());
+        assert!(matches!(e, NetError::InvalidInvite), "{text:?}: {e:?}");
     }
 }
 
-#[test]
-fn ac_30_name_of_63_bytes_is_accepted() {
-    let (result, reply, called, _) = pair_with_raw_name(&"a".repeat(63));
-    assert!(called, "confirm must be called for a 63-byte name");
-    if let Some(r) = reply {
-        assert_ne!(r["reason"], "protocol", "{r}");
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_6_joining_your_own_invite_is_refused() {
+    let a = device("Alice").await;
+    let text = invite_text(&a).await;
+
+    let e = err_of(join(&a, &text).await);
+    assert!(matches!(e, NetError::OwnInvite), "{e:?}");
+    assert!(a.peers().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_7_an_invalid_name_is_refused_and_the_invite_stays() {
+    let a = device("Alice").await;
+    let b = device("Bob").await;
+    let text = invite_text(&a).await;
+    let secret = secret_of(&text);
+    let stranger = raw_endpoint(ALPN, None).await;
+
+    for name in [String::new(), "n".repeat(64)] {
+        let request = pair_request(&secret, Id::new(), &name);
+        let answer = raw_call(&stranger, a.node.addr(), &request).await;
+        assert_eq!(answer, error_answer("protocol"), "name {name:?}");
+        assert!(a.peers().is_empty(), "name {name:?}");
     }
-    assert!(!matches!(err_of(result), NetError::Protocol(_)));
+
+    join_ok(&b, &text).await;
+    assert_eq!(a.peers().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_8_pairing_again_with_a_new_key_replaces_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_file = dir.path().join("b.key");
+    let load = || Identity::load_or_create(&key_file).unwrap();
+    let a = device("Alice").await;
+    let core_b = new_core("Bob");
+
+    let first = load();
+    let b = start(core_b, &first, opts()).await;
+    join_ok(&b, &invite_text(&a).await).await;
+    assert_eq!(a.peers()[0].public_key, first.public_key());
+    let core_b = b.stop().await;
+
+    std::fs::remove_file(&key_file).unwrap();
+    let second = load();
+    assert_ne!(first.public_key(), second.public_key());
+    let b = start(core_b, &second, opts()).await;
+    join_ok(&b, &invite_text(&a).await).await;
+
+    let peers = a.peers();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].device_id, b.device_id());
+    assert_eq!(peers[0].public_key, second.public_key());
+}
+
+/// IF-3 step 5, seen from the caller: the inviter is played by hand.
+#[tokio::test(flavor = "multi_thread")]
+async fn if3_join_sends_the_pair_request_and_stores_the_inviter() {
+    let b = device("Bob").await;
+    let inviter = raw_endpoint(ALPN, None).await;
+    let inviter_device = Id::new();
+    let secret = "000102030405060708090a0b0c0d0e0f";
+    let text = encode_invite(&serde_json::json!({"addr": raw_addr(&inviter), "secret": secret}));
+
+    let serve = async {
+        let mut raw = Raw::accept(&inviter).await;
+        let request = raw.recv_json().await;
+        raw.send_json(&serde_json::json!({
+            "type": "paired", "device_id": inviter_device.to_string(), "name": "Raw",
+        }))
+        .await;
+        raw.wait_closed().await;
+        request
+    };
+    let (request, joined) = tokio::join!(serve, join(&b, &text));
+
+    assert_eq!(request, pair_request(secret, b.device_id(), "Bob"));
+    let joined = joined.unwrap_or_else(|e| panic!("join: {e:?}"));
+    assert_eq!(
+        (joined.device_id, joined.name.as_str(), joined.public_key),
+        (inviter_device, "Raw", raw_key(&inviter))
+    );
+    assert_eq!(b.peers(), vec![joined]);
+}
+
+/// IF-3 step 4: the `invite` reason seen by the caller.
+#[tokio::test(flavor = "multi_thread")]
+async fn if3_an_invite_error_answer_is_invite_refused() {
+    let b = device("Bob").await;
+    let inviter = raw_endpoint(ALPN, None).await;
+    let text = encode_invite(&serde_json::json!({
+        "addr": raw_addr(&inviter), "secret": "000102030405060708090a0b0c0d0e0f",
+    }));
+
+    let serve = async {
+        let mut raw = Raw::accept(&inviter).await;
+        raw.recv_json().await;
+        raw.send_json(&error_answer("invite")).await;
+        raw.wait_closed().await;
+    };
+    let (_, joined) = tokio::join!(serve, join(&b, &text));
+
+    let e = err_of(joined);
+    assert!(matches!(e, NetError::InviteRefused), "{e:?}");
+    assert!(b.peers().is_empty());
 }

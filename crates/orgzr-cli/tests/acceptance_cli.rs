@@ -1,6 +1,8 @@
-//! AC-21..AC-26: the `orgzr` binary, network commands over loopback (no mDNS).
+//! The `orgzr` binary: release-0.1 AC-21 to AC-25 (network commands over loopback) and the
+//! sync-network criteria it keeps (`sn_ac_*`).
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
+use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -55,23 +57,15 @@ struct Proc {
     closed: Arc<AtomicBool>,
 }
 
-fn spawn(db: &Path, args: &[&str], stdin: Option<&str>) -> Proc {
+fn spawn(db: &Path, args: &[&str]) -> Proc {
     let mut cmd = Command::new(BIN);
     cmd.arg("--db")
         .arg(db)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
+        .stdin(Stdio::null());
     let mut child = cmd.spawn().unwrap();
-    if let Some(text) = stdin {
-        let mut pipe = child.stdin.take().unwrap();
-        let _ = pipe.write_all(text.as_bytes());
-    }
     let stdout = Arc::new(Mutex::new(String::new()));
     let stderr = Arc::new(Mutex::new(String::new()));
     let closed = Arc::new(AtomicBool::new(false));
@@ -177,7 +171,7 @@ impl Drop for Proc {
 }
 
 fn run(db: &Path, args: &[&str]) -> Out {
-    spawn(db, args, None).finish()
+    spawn(db, args).finish()
 }
 
 fn ok(db: &Path, args: &[&str]) -> Out {
@@ -186,57 +180,66 @@ fn ok(db: &Path, args: &[&str]) -> Out {
     out
 }
 
-fn code_of(out: &Out) -> String {
-    let line = out
-        .stdout
-        .lines()
-        .find(|l| l.contains("Code: "))
-        .unwrap_or_else(|| panic!("no code line in {:?} / {:?}", out.stdout, out.stderr));
-    let code: String = line
-        .split("Code: ")
-        .nth(1)
-        .unwrap()
-        .trim()
-        .chars()
-        .take(6)
-        .collect();
-    assert!(
-        code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()),
-        "{line}"
-    );
-    code
+/// The invite text printed by `peer invite`.
+fn invite_text(inviter: &Proc) -> String {
+    let line = inviter.wait_line("orgzr1:").unwrap_or_else(|| {
+        panic!(
+            "no invite printed; stderr: {}",
+            inviter.stderr.lock().unwrap()
+        )
+    });
+    line.trim().to_string()
 }
 
-/// Pairs `a` (listener, named Alice) with `b` (connector, named Bob) through the CLI.
-fn pair_through_cli(dir: &TempDir, b_answer: &str) -> (PathBuf, PathBuf, Out, Out) {
+/// Two named databases, `a` (Alice, invites) and `b` (Bob, joins), paired through the CLI.
+fn pair_through_cli(dir: &TempDir) -> (PathBuf, PathBuf, Out, Out) {
     let (a, b) = (dir.db("a"), dir.db("b"));
     ok(&a, &["name", "set", "Alice"]);
     ok(&b, &["name", "set", "Bob"]);
-    let listener = spawn(
-        &a,
-        &["peer", "listen", "--listen", "127.0.0.1:0", "--no-mdns"],
-        Some("y\n"),
-    );
-    let addr = listener.listen_addr();
-    let connector = spawn(
-        &b,
-        &["peer", "pair", "--addr", &addr, "--no-mdns"],
-        Some(b_answer),
-    );
-    let out_b = connector.finish();
-    let out_a = listener.finish();
+    let inviter = spawn(&a, &["peer", "invite", "--loopback"]);
+    let text = invite_text(&inviter);
+    let out_b = run(&b, &["peer", "join", &text, "--loopback"]);
+    let out_a = inviter.finish();
     (a, b, out_a, out_b)
 }
 
-// --- Tests ---
+fn assert_success(out: &Out) {
+    assert_eq!(out.code, Some(0), "{}{}", out.stdout, out.stderr);
+}
+
+fn sorted_shop_list(db: &Path) -> Vec<String> {
+    let mut lines: Vec<String> = ok(db, &["shop", "list"])
+        .stdout
+        .lines()
+        .map(String::from)
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// A database holding one trusted peer named Bob, added without the network.
+fn with_peer_bob(dir: &TempDir, key: u8) -> (PathBuf, Id) {
+    let db = dir.db("a");
+    let peer_id = Id::new();
+    let mut core = Core::open(&db).unwrap();
+    core.trust_peer(&TrustedPeer {
+        device_id: peer_id,
+        name: "Bob".to_string(),
+        public_key: [key; 32],
+        paired_at: 1_700_000_000_000,
+    })
+    .unwrap();
+    (db, peer_id)
+}
+
+// --- release-0.1 ---
 
 #[test]
-fn ac_21_pairing_prints_same_code_and_lists_each_other() {
+fn ac_21_invite_and_join_pair_both_databases() {
     let dir = TempDir::new();
-    let (a, b, out_a, out_b) = pair_through_cli(&dir, "y\n");
-    assert_eq!(out_a.code, Some(0), "{}{}", out_a.stdout, out_a.stderr);
-    assert_eq!(out_b.code, Some(0), "{}{}", out_b.stdout, out_b.stderr);
-    assert_eq!(code_of(&out_a), code_of(&out_b));
+    let (a, b, out_a, out_b) = pair_through_cli(&dir);
+    assert_success(&out_a);
+    assert_success(&out_b);
     assert!(
         out_a.stdout.contains("Paired with Bob."),
         "{}",
@@ -247,39 +250,27 @@ fn ac_21_pairing_prints_same_code_and_lists_each_other() {
         "{}",
         out_b.stdout
     );
-    assert!(
-        out_a
-            .stdout
-            .contains("Same code on the other device? [y/N]"),
-        "{}",
-        out_a.stdout
-    );
     assert!(ok(&a, &["peer", "list"]).stdout.contains("Bob"));
     assert!(ok(&b, &["peer", "list"]).stdout.contains("Alice"));
 }
 
 #[test]
-fn ac_22_sync_serve_and_sync_with_converge_without_stdin() {
+fn ac_22_sync_serve_and_sync_with_converge() {
     let dir = TempDir::new();
-    let (a, b, ..) = pair_through_cli(&dir, "y\n");
+    let (a, b, out_a, out_b) = pair_through_cli(&dir);
+    assert_success(&out_a);
+    assert_success(&out_b);
     ok(&a, &["shop", "add", "milk"]);
     ok(&b, &["shop", "add", "bread"]);
 
-    let server = spawn(
-        &a,
-        &["sync", "serve", "--listen", "127.0.0.1:0", "--no-mdns"],
-        None,
-    );
+    let server = spawn(&a, &["sync", "serve", "--loopback"]);
     let addr = server.listen_addr();
-    let client = spawn(
-        &b,
-        &["sync", "with", "Alice", "--addr", &addr, "--no-mdns"],
-        None,
-    );
-    let out_b = client.finish();
+    assert!(addr.starts_with("127.0.0.1:"), "{addr}");
+    let out_b = run(&b, &["sync", "with", "Alice", "--loopback", &addr]);
     let out_a = server.finish();
-    assert_eq!(out_b.code, Some(0), "{}{}", out_b.stdout, out_b.stderr);
-    assert_eq!(out_a.code, Some(0), "{}{}", out_a.stdout, out_a.stderr);
+
+    assert_success(&out_b);
+    assert_success(&out_a);
     assert!(
         out_b.stdout.contains("Synced with Alice."),
         "{}",
@@ -290,37 +281,129 @@ fn ac_22_sync_serve_and_sync_with_converge_without_stdin() {
         "{}",
         out_a.stdout
     );
-
-    let sorted = |db: &Path| {
-        let mut lines: Vec<String> = ok(db, &["shop", "list"])
-            .stdout
-            .lines()
-            .map(String::from)
-            .collect();
-        lines.sort();
-        lines
-    };
-    let (la, lb) = (sorted(&a), sorted(&b));
+    let (la, lb) = (sorted_shop_list(&a), sorted_shop_list(&b));
     assert_eq!(la, lb);
     assert!(la.iter().any(|l| l.contains("milk")) && la.iter().any(|l| l.contains("bread")));
 }
 
+/// IF-4: a failed connection from a stranger is reported and the command keeps waiting.
 #[test]
-fn ac_23_pairing_refused_by_one_side_stores_nothing() {
+fn if4_a_stranger_does_not_end_sync_serve() {
     let dir = TempDir::new();
-    let (a, b, out_a, out_b) = pair_through_cli(&dir, "n\n");
-    assert_eq!(out_a.code, Some(1), "{}{}", out_a.stdout, out_a.stderr);
-    assert_eq!(out_b.code, Some(1), "{}{}", out_b.stdout, out_b.stderr);
-    assert!(out_a.stderr.contains("Error:"), "{}", out_a.stderr);
-    assert!(out_b.stderr.contains("Error:"), "{}", out_b.stderr);
-    let la = ok(&a, &["peer", "list"]).stdout;
-    let lb = ok(&b, &["peer", "list"]).stdout;
-    assert!(!la.contains("Bob"), "{la}");
-    assert!(!lb.contains("Alice"), "{lb}");
+    let (a, b, out_a, out_b) = pair_through_cli(&dir);
+    assert_success(&out_a);
+    assert_success(&out_b);
+    // `c` believes it is paired with Alice; Alice does not know it.
+    let c = dir.db("c");
+    ok(&c, &["name", "set", "Carol"]);
+    let alice = Core::open(&b).unwrap().trusted_peers().unwrap().remove(0);
+    Core::open(&c).unwrap().trust_peer(&alice).unwrap();
+
+    let server = spawn(&a, &["sync", "serve", "--loopback"]);
+    let addr = server.listen_addr();
+    let out_c = run(&c, &["sync", "with", "Alice", "--loopback", &addr]);
+    assert_eq!(out_c.code, Some(1), "{}{}", out_c.stdout, out_c.stderr);
+    let out_b = run(&b, &["sync", "with", "Alice", "--loopback", &addr]);
+    let out_a = server.finish();
+
+    assert_success(&out_b);
+    assert_success(&out_a);
+    assert!(
+        out_a.stdout.contains("Synced with Bob."),
+        "{}",
+        out_a.stdout
+    );
+    assert!(!out_a.stderr.trim().is_empty(), "the failure is printed");
 }
 
 #[test]
-fn ac_24_name_set_then_name_prints_it() {
+fn ac_23_join_with_a_text_that_is_not_an_invite() {
+    let dir = TempDir::new();
+    let a = dir.db("a");
+    let out = run(&a, &["peer", "join", "hello", "--loopback"]);
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("Error: not an orgzr invite"),
+        "{}",
+        out.stderr
+    );
+    assert!(!ok(&a, &["peer", "list"]).stdout.contains("paired"));
+}
+
+#[test]
+fn ac_24_network_commands_are_refused_while_the_app_runs() {
+    let dir = TempDir::new();
+    let a = dir.db("a");
+    let _app = Core::open_app(&a).unwrap(); // holds the app lock
+    let commands: [&[&str]; 4] = [
+        &["peer", "invite", "--loopback"],
+        &["peer", "join", "orgzr1:x", "--loopback"],
+        &["sync", "serve", "--loopback"],
+        &["sync", "with", "Bob", "--loopback", "127.0.0.1:9"],
+    ];
+    for args in commands {
+        let out = run(&a, args);
+        assert_eq!(out.code, Some(1), "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr
+                .contains("this command writes; close the app first"),
+            "{args:?}: {}",
+            out.stderr
+        );
+    }
+}
+
+#[test]
+fn ac_25_sync_with_unknown_plug_fails_without_connecting() {
+    let dir = TempDir::new();
+    let (a, _) = with_peer_bob(&dir, 7);
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+
+    let out = run(
+        &a,
+        &[
+            "sync",
+            "with",
+            "Bob",
+            "--loopback",
+            &addr,
+            "-p",
+            "nosuchplug",
+        ],
+    );
+
+    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("Error: unknown plug: nosuchplug"),
+        "{}",
+        out.stderr
+    );
+    socket.set_nonblocking(true).unwrap();
+    assert!(socket.recv_from(&mut [0u8; 2048]).is_err(), "it connected");
+}
+
+/// IF-4: the commands and flags of the former transport are gone.
+#[test]
+fn if4_former_commands_and_flags_are_rejected() {
+    let dir = TempDir::new();
+    let a = dir.db("a");
+    // Loopback only and no mDNS: harmless if a binary still accepts them.
+    let commands: [&[&str]; 3] = [
+        &["peer", "listen", "--listen", "127.0.0.1:0", "--no-mdns"],
+        &["peer", "pair", "--addr", "127.0.0.1:9", "--no-mdns"],
+        &["sync", "serve", "--listen", "127.0.0.1:0", "--no-mdns"],
+    ];
+    for args in commands {
+        let out = run(&a, args);
+        assert_eq!(out.code, Some(2), "{args:?}: {}{}", out.stdout, out.stderr);
+    }
+}
+
+// --- kept from sync-network ---
+
+#[test]
+fn sn_ac_24_name_set_then_name_prints_it() {
     let dir = TempDir::new();
     let a = dir.db("a");
     ok(&a, &["name", "set", "Kitchen"]);
@@ -328,14 +411,14 @@ fn ac_24_name_set_then_name_prints_it() {
 }
 
 #[test]
-fn ac_24_name_defaults_to_a_non_empty_hostname() {
+fn sn_ac_24_name_defaults_to_a_non_empty_hostname() {
     let dir = TempDir::new();
     let out = ok(&dir.db("fresh"), &["name"]);
     assert!(!out.stdout.trim().is_empty());
 }
 
 #[test]
-fn ac_25_peer_remove_by_short_id_and_unknown_prefix() {
+fn sn_ac_25_peer_remove_by_short_id_and_unknown_prefix() {
     let dir = TempDir::new();
     let a = dir.db("a");
     let peer_id = Id::new();
@@ -374,32 +457,7 @@ fn ac_25_peer_remove_by_short_id_and_unknown_prefix() {
 }
 
 #[test]
-fn ac_26_network_and_name_commands_are_refused_while_the_app_runs() {
-    let dir = TempDir::new();
-    let a = dir.db("a");
-    let _app = Core::open_app(&a).unwrap(); // holds the app lock
-    let commands: [&[&str]; 6] = [
-        &["peer", "pair", "--addr", "127.0.0.1:9", "--no-mdns"],
-        &["sync", "with", "Bob", "--addr", "127.0.0.1:9", "--no-mdns"],
-        &["name", "set", "Kitchen"],
-        &["peer", "listen", "--listen", "127.0.0.1:0", "--no-mdns"],
-        &["sync", "serve", "--listen", "127.0.0.1:0", "--no-mdns"],
-        &["peer", "remove", "Bob"],
-    ];
-    for args in commands {
-        let out = run(&a, args);
-        assert_eq!(out.code, Some(1), "{args:?}: {}{}", out.stdout, out.stderr);
-        assert!(
-            out.stderr
-                .contains("this command writes; close the app first"),
-            "{args:?}: {}",
-            out.stderr
-        );
-    }
-}
-
-#[test]
-fn ac_28_peer_remove_by_full_hyphenated_id() {
+fn sn_ac_28_peer_remove_by_full_hyphenated_id() {
     let dir = TempDir::new();
     let a = dir.db("a");
     let peer_id = Id::new();
@@ -418,64 +476,4 @@ fn ac_28_peer_remove_by_full_hyphenated_id() {
     assert!(ok(&a, &["peer", "list"]).stdout.contains("Bob"));
     ok(&a, &["peer", "remove", &full]);
     assert!(!ok(&a, &["peer", "list"]).stdout.contains("Bob"));
-}
-
-#[test]
-fn ac_29_sync_with_unknown_plug_fails_before_connecting() {
-    let dir = TempDir::new();
-    let a = dir.db("a");
-    {
-        let mut core = Core::open(&a).unwrap();
-        core.trust_peer(&TrustedPeer {
-            device_id: Id::new(),
-            name: "Bob".to_string(),
-            public_key: [7u8; 32],
-            paired_at: 1_700_000_000_000,
-        })
-        .unwrap();
-    }
-    let out = run(
-        &a,
-        &[
-            "sync",
-            "with",
-            "Bob",
-            "--addr",
-            "127.0.0.1:1",
-            "--no-mdns",
-            "-p",
-            "nosuchplug",
-        ],
-    );
-    assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
-    assert!(
-        out.stderr.contains("Error: unknown plug: nosuchplug"),
-        "{}",
-        out.stderr
-    );
-}
-
-#[test]
-fn ac_31_listen_on_wildcard_prints_a_reachable_address() {
-    let dir = TempDir::new();
-    let (a, b) = (dir.db("a"), dir.db("b"));
-    ok(&a, &["name", "set", "Alice"]);
-    ok(&b, &["name", "set", "Bob"]);
-    let listener = spawn(
-        &a,
-        &["peer", "listen", "--listen", "0.0.0.0:0", "--no-mdns"],
-        Some("y\n"),
-    );
-    let addr = listener.listen_addr();
-    let sock: std::net::SocketAddr = addr.parse().unwrap_or_else(|e| panic!("{addr:?}: {e}"));
-    assert!(!sock.ip().is_unspecified(), "printed {addr}");
-    let connector = spawn(
-        &b,
-        &["peer", "pair", "--addr", &addr, "--no-mdns"],
-        Some("y\n"),
-    );
-    let out_b = connector.finish();
-    let out_a = listener.finish();
-    assert_eq!(out_b.code, Some(0), "{}{}", out_b.stdout, out_b.stderr);
-    assert_eq!(out_a.code, Some(0), "{}{}", out_a.stdout, out_a.stderr);
 }

@@ -1,6 +1,5 @@
-//! AC-1..AC-6: identity key file and core storage of the device name and trusted peers.
-
-mod common;
+//! sync-network AC-1 to AC-6 (kept by release-0.1): identity key file and core storage of the
+//! device name and trusted peers.
 
 use std::os::unix::fs::PermissionsExt;
 
@@ -18,14 +17,15 @@ fn peer(id: Id, name: &str, key: u8) -> TrustedPeer {
 }
 
 fn key_error(result: Result<Identity, NetError>) -> (String, std::path::PathBuf) {
-    match common::err_of(result) {
-        NetError::KeyFile { path, reason } => (reason, path),
-        other => panic!("expected KeyFile, got {other:?}"),
+    match result {
+        Err(NetError::KeyFile { path, reason }) => (reason, path),
+        Err(other) => panic!("expected KeyFile, got {other:?}"),
+        Ok(_) => panic!("expected KeyFile, got Ok"),
     }
 }
 
 #[test]
-fn ac_1_key_file_created_32_bytes_mode_0600_and_stable() {
+fn sn_ac_1_key_file_created_32_bytes_mode_0600_and_stable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("device.key");
     let first = Identity::load_or_create(&path).unwrap_or_else(|e| panic!("create: {e:?}"));
@@ -40,13 +40,13 @@ fn ac_1_key_file_created_32_bytes_mode_0600_and_stable() {
 }
 
 #[test]
-fn ac_1_key_path_is_next_to_the_database() {
+fn sn_ac_1_key_path_is_next_to_the_database() {
     let path = key_path(std::path::Path::new("/some/dir/orgzr.db"));
     assert_eq!(path, std::path::PathBuf::from("/some/dir/orgzr.db.key"));
 }
 
 #[test]
-fn ac_2_wrong_size_key_file_is_an_error_and_untouched() {
+fn sn_ac_2_wrong_size_key_file_is_an_error_and_untouched() {
     for size in [0usize, 31, 33, 64] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("device.key");
@@ -60,7 +60,7 @@ fn ac_2_wrong_size_key_file_is_an_error_and_untouched() {
 }
 
 #[test]
-fn ac_3_key_file_open_to_group_or_others_is_refused() {
+fn sn_ac_3_key_file_open_to_group_or_others_is_refused() {
     for mode in [0o644u32, 0o640, 0o604, 0o660] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("device.key");
@@ -78,7 +78,7 @@ fn ac_3_key_file_open_to_group_or_others_is_refused() {
 }
 
 #[test]
-fn ac_4_device_name_is_trimmed_and_validated() {
+fn sn_ac_4_device_name_is_trimmed_and_validated() {
     let mut core = Core::open_in_memory().unwrap();
     assert_eq!(core.device_name().unwrap(), None);
     core.set_device_name("  Kitchen phone ").unwrap();
@@ -111,7 +111,7 @@ fn ac_4_device_name_is_trimmed_and_validated() {
 }
 
 #[test]
-fn ac_4_device_name_accepts_63_bytes_and_1_byte() {
+fn sn_ac_4_device_name_accepts_63_bytes_and_1_byte() {
     let mut core = Core::open_in_memory().unwrap();
     core.set_device_name(&"a".repeat(63)).unwrap();
     assert_eq!(core.device_name().unwrap().unwrap().len(), 63);
@@ -120,7 +120,7 @@ fn ac_4_device_name_accepts_63_bytes_and_1_byte() {
 }
 
 #[test]
-fn ac_5_trust_peer_replaces_same_device_id_and_remove_peer_reports() {
+fn sn_ac_5_trust_peer_replaces_same_device_id_and_remove_peer_reports() {
     let mut core = Core::open_in_memory().unwrap();
     let id = Id::new();
     let other = Id::new();
@@ -161,7 +161,7 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn ac_6_snapshot_and_database_do_not_leak_keys_or_name() {
+fn sn_ac_6_snapshot_and_database_do_not_leak_keys_or_name() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("a.db");
     let key_file = key_path(&db);
@@ -203,4 +203,19 @@ fn ac_6_snapshot_and_database_do_not_leak_keys_or_name() {
         "the private key must never be in the database"
     );
     let _ = identity;
+}
+
+/// release-0.1 IF-1: the file holds the iroh secret key, `public_key` is the endpoint id.
+#[test]
+fn if1_public_key_is_the_iroh_endpoint_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("device.key");
+    let secret = [42u8; 32];
+    std::fs::write(&path, secret).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let identity = Identity::load_or_create(&path).unwrap_or_else(|e| panic!("load: {e:?}"));
+
+    let expected = iroh::SecretKey::from_bytes(&secret).public();
+    assert_eq!(identity.public_key(), *expected.as_bytes());
 }

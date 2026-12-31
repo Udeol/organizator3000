@@ -1,232 +1,348 @@
-//! AC-11..AC-20: sync sessions over loopback TCP.
+//! release-0.1 AC-9 to AC-20: sync sessions over loopback iroh.
 
 mod common;
 
 use std::collections::BTreeMap;
-use std::net::TcpStream;
-use std::thread;
+use std::io::Write;
+use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use common::*;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use orgzr_core::kit::Id;
 use orgzr_core::shopz::NewItem;
 use orgzr_core::taskz::{NewTask, TaskPatch};
-use orgzr_core::{Core, MergeOptions, Strategy};
-use orgzr_net::{Identity, NetError, Options, SessionReport, sync_connect, sync_serve};
+use orgzr_core::{MergeOptions, Snapshot, Strategy};
+use orgzr_net::{Event, Identity, NetError, Options, SessionReport};
+use serde_json::{Value, json};
 
-type Session = (
-    Result<SessionReport, NetError>,
-    Result<SessionReport, NetError>,
-);
+const MIB: usize = 1024 * 1024;
 
-/// Runs `sync_serve` on `server` and `sync_connect` (to `peer`) on `client`.
-fn run_sync(
-    server: (&mut Core, &Identity),
-    client: (&mut Core, &Identity),
+async fn sync_at(
+    from: &Device,
     peer: Id,
+    addr: Option<SocketAddr>,
     strategies: BTreeMap<String, Strategy>,
-    o: &Options,
-) -> Session {
-    let (listener, addr) = loopback();
-    thread::scope(|s| {
-        let h = s.spawn(|| sync_serve(&listener, server.0, server.1, o));
-        let rc = sync_connect(addr, client.0, client.1, peer, &[], strategies, o);
-        (h.join().unwrap(), rc)
-    })
+) -> Result<SessionReport, NetError> {
+    within(from.node.sync_with(peer, addr, &[], strategies)).await
 }
 
-fn add_data(core: &mut Core, item: &str, task: &str) {
-    core.shopz().add(NewItem::new(item, None)).unwrap();
-    core.taskz().add(NewTask::new(task)).unwrap();
+async fn try_sync(from: &Device, to: &Device) -> Result<SessionReport, NetError> {
+    sync_at(from, to.device_id(), Some(to.socket()), all_merge()).await
 }
 
-fn titles(core: &mut Core) -> Vec<String> {
-    let mut t: Vec<String> = core
-        .taskz()
-        .list()
-        .unwrap()
-        .into_iter()
-        .map(|t| t.title)
-        .collect();
-    t.sort();
-    t
+async fn sync(from: &Device, to: &Device) -> SessionReport {
+    try_sync(from, to)
+        .await
+        .unwrap_or_else(|e| panic!("sync: {e:?}"))
 }
 
-#[test]
-fn ac_11_paired_cores_converge_and_report_received_rows() {
-    let ((mut a, ida), (mut b, idb)) = paired();
-    add_data(&mut a, "milk", "call plumber");
-    add_data(&mut b, "bread", "water plants");
-    let a_dev = a.device_id();
-    let b_dev = b.device_id();
-
-    let (rs, rc) = run_sync((&mut a, &ida), (&mut b, &idb), a_dev, all_merge(), &opts());
-    let rs = rs.unwrap_or_else(|e| panic!("server: {e:?}"));
-    let rc = rc.unwrap_or_else(|e| panic!("client: {e:?}"));
-
-    assert_converged(&a, &b);
-    assert_eq!(a.shopz().list().unwrap().len(), 2);
-    assert_eq!(b.shopz().list().unwrap().len(), 2);
-    assert_eq!(titles(&mut a), vec!["call plumber", "water plants"]);
-    assert_eq!(titles(&mut b), vec!["call plumber", "water plants"]);
-    assert_eq!(rs.peer.device_id, b_dev);
-    assert_eq!(rc.peer.device_id, a_dev);
-    // Each side received one shop row and one task row.
-    assert_eq!(total(&rs.merge).inserted, 2);
-    assert_eq!(total(&rc.merge).inserted, 2);
-}
-
-#[test]
-fn ac_12_second_sync_without_edits_reports_nothing() {
-    let ((mut a, ida), (mut b, idb)) = paired();
-    add_data(&mut a, "milk", "call plumber");
-    add_data(&mut b, "bread", "water plants");
-    let a_dev = a.device_id();
-    let (rs, rc) = run_sync((&mut a, &ida), (&mut b, &idb), a_dev, all_merge(), &opts());
-    rs.unwrap_or_else(|e| panic!("first server: {e:?}"));
-    rc.unwrap_or_else(|e| panic!("first client: {e:?}"));
-
-    let (rs, rc) = run_sync((&mut a, &ida), (&mut b, &idb), a_dev, all_merge(), &opts());
-    let rs = rs.unwrap_or_else(|e| panic!("second server: {e:?}"));
-    let rc = rc.unwrap_or_else(|e| panic!("second client: {e:?}"));
-    for report in [&rs.merge, &rc.merge] {
-        let t = total(report);
-        assert_eq!(
-            (t.inserted, t.updated, t.conflicts, t.resurrected, t.removed),
-            (0, 0, 0, 0, 0)
-        );
+async fn synced_event(device: &mut Device) -> SessionReport {
+    match device.event().await {
+        Event::Synced(report) => report,
+        Event::Failed(e) => panic!("Failed: {e:?}"),
+        Event::Paired(_) => panic!("expected Synced, got Paired"),
     }
+}
+
+fn counts(report: &SessionReport) -> (usize, usize, usize, usize, usize) {
+    let t = total(&report.merge);
+    (t.inserted, t.updated, t.conflicts, t.resurrected, t.removed)
+}
+
+fn sync_request(device_id: Id, snapshot: &Snapshot) -> Value {
+    json!({"type": "sync", "device_id": device_id.to_string(), "snapshot": snapshot})
+}
+
+/// A caller played by hand that `a` trusts, with one item and one task of its own.
+async fn trusted_raw(a: &Device) -> (iroh::Endpoint, orgzr_core::Core, Snapshot) {
+    let endpoint = raw_endpoint(ALPN, None).await;
+    let mut core = orgzr_core::Core::open_in_memory().unwrap();
+    add_data(&mut core, "bread", "water plants");
+    trust_key(&mut a.lock(), core.device_id(), raw_key(&endpoint), "Raw");
+    let mut snapshot = core.export(&[]).unwrap();
+    snapshot.strategies = all_merge();
+    (endpoint, core, snapshot)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_9_sync_converges_and_each_side_reports_what_it_received() {
+    let (mut a, b) = paired().await;
+    a.add_data("milk", "call plumber");
+    b.add_data("bread", "water plants");
+
+    let report_b = sync(&b, &a).await;
+    let report_a = synced_event(&mut a).await;
+
+    assert_converged(&a, &b);
+    assert_eq!(a.lock().shopz().list().unwrap().len(), 2);
+    assert_eq!(titles(&mut a.lock()), vec!["call plumber", "water plants"]);
+    assert_eq!(report_a.peer.device_id, b.device_id());
+    assert_eq!(report_b.peer.device_id, a.device_id());
+    // One shop row and one task row each way.
+    assert_eq!(total(&report_a.merge).inserted, 2);
+    assert_eq!(total(&report_b.merge).inserted, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_10_a_second_sync_without_edits_changes_nothing() {
+    let (mut a, b) = paired().await;
+    a.add_data("milk", "call plumber");
+    b.add_data("bread", "water plants");
+    sync(&b, &a).await;
+    synced_event(&mut a).await;
+
+    let report_b = sync(&b, &a).await;
+    let report_a = synced_event(&mut a).await;
+
+    assert_eq!(counts(&report_a), (0, 0, 0, 0, 0));
+    assert_eq!(counts(&report_b), (0, 0, 0, 0, 0));
     assert_converged(&a, &b);
 }
 
-#[test]
-fn ac_13_unpaired_client_is_refused_and_nothing_changes() {
-    let (mut a, ida) = device();
-    let (mut b, idb) = device();
-    add_data(&mut a, "milk", "call plumber");
-    add_data(&mut b, "bread", "water plants");
-    let a_dev = a.device_id();
-    let (before_a, before_b) = (state(&a), state(&b));
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_11_an_untrusted_caller_is_refused_and_nothing_changes() {
+    let a = device("Alice").await;
+    let c = device("Carol").await;
+    c.trust(&a, "Alice");
+    a.add_data("milk", "call plumber");
+    c.add_data("bread", "water plants");
+    let (before_a, before_c) = (a.state(), c.state());
 
-    let (rs, rc) = run_sync((&mut a, &ida), (&mut b, &idb), a_dev, all_merge(), &opts());
-    assert!(matches!(err_of(rs), NetError::UntrustedPeer), "server");
-    assert!(matches!(err_of(rc), NetError::UntrustedPeer), "client");
-    assert_eq!(state(&a), before_a);
-    assert_eq!(state(&b), before_b);
+    let e = err_of(try_sync(&c, &a).await);
+
+    assert!(matches!(e, NetError::UntrustedPeer), "{e:?}");
+    assert_eq!(a.state(), before_a);
+    assert_eq!(c.state(), before_c);
 }
 
-#[test]
-fn ac_14_spoofed_device_id_with_other_key_is_refused() {
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_11_a_copy_of_a_trusted_database_with_another_key_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut a, ida) = device();
-    let a_dev = a.device_id();
-    let idb = Identity::generate();
-    let b_path = dir.path().join("b.db");
-    let c_path = dir.path().join("c.db");
+    let (b_path, c_path) = (dir.path().join("b.db"), dir.path().join("c.db"));
+    let a = device("Alice").await;
+    let (a_id, b_identity) = (a.device_id(), Identity::generate());
     {
-        let mut b = Core::open(&b_path).unwrap();
-        trust(&mut b, &a, &ida, "Alice");
+        let mut b = orgzr_core::Core::open(&b_path).unwrap();
+        b.set_device_name("Bob").unwrap();
+        trust_key(&mut b, a_id, a.key, "Alice");
         add_data(&mut b, "bread", "water plants");
-        trust(&mut a, &b, &idb, "Bob");
+        trust_key(&mut a.lock(), b.device_id(), b_identity.public_key(), "Bob");
     }
     std::fs::copy(&b_path, &c_path).unwrap();
-    let mut c = Core::open(&c_path).unwrap();
-    let idc = Identity::generate(); // its own key, not B's
-    add_data(&mut a, "milk", "call plumber");
-    let before_a = state(&a);
+    let c = orgzr_core::Core::open(&c_path).unwrap();
+    let c = start(
+        std::sync::Arc::new(std::sync::Mutex::new(c)),
+        &Identity::generate(),
+        opts(),
+    )
+    .await;
+    a.add_data("milk", "call plumber");
+    let before = a.state();
 
-    let (rs, rc) = run_sync((&mut a, &ida), (&mut c, &idc), a_dev, all_merge(), &opts());
-    assert!(matches!(err_of(rs), NetError::UntrustedPeer), "server");
-    assert!(matches!(err_of(rc), NetError::UntrustedPeer), "client");
-    assert_eq!(state(&a), before_a);
+    let e = err_of(try_sync(&c, &a).await);
+
+    assert!(matches!(e, NetError::UntrustedPeer), "{e:?}");
+    assert_eq!(a.state(), before);
 }
 
-#[test]
-fn ac_15_connecting_to_an_impostor_listener_is_refused() {
-    let (mut a, ida) = device();
-    let (b, idb) = device();
-    let (mut i, idi) = device(); // impostor: own key, trusts A
-    trust(&mut a, &b, &idb, "Bob");
-    trust(&mut i, &a, &ida, "Alice");
-    add_data(&mut a, "milk", "call plumber");
-    add_data(&mut i, "bread", "water plants");
-    let b_dev = b.device_id();
-    let (before_a, before_i) = (state(&a), state(&i));
-
-    // I listens; A connects asking for B.
-    let (rs, rc) = run_sync((&mut i, &idi), (&mut a, &ida), b_dev, all_merge(), &opts());
-    assert!(matches!(err_of(rc), NetError::UntrustedPeer), "A");
-    assert!(rs.is_err(), "impostor's sync_serve must fail");
-    assert_eq!(state(&a), before_a);
-    assert_eq!(state(&i), before_i, "impostor must not receive a snapshot");
-}
-
-#[test]
-fn ac_16_snapshot_over_one_mib_converges() {
-    let ((mut a, ida), (mut b, idb)) = paired();
-    for n in 0..2000 {
-        a.taskz()
-            .add(NewTask {
-                notes: Some(format!("{n}:{}", "long note ".repeat(80))),
-                ..NewTask::new(format!("task {n}"))
-            })
-            .unwrap();
-    }
-    b.taskz().add(NewTask::new("only on b")).unwrap();
-    assert!(a.export(&[]).unwrap().to_json().unwrap().len() > 1024 * 1024);
-    let a_dev = a.device_id();
-    let o = Options {
-        io_timeout: Duration::from_secs(30),
-        ..opts()
-    };
-
-    let (rs, rc) = run_sync((&mut a, &ida), (&mut b, &idb), a_dev, all_merge(), &o);
-    rs.unwrap_or_else(|e| panic!("server: {e:?}"));
-    rc.unwrap_or_else(|e| panic!("client: {e:?}"));
-    assert_converged(&a, &b);
-    assert_eq!(b.taskz().list().unwrap().len(), 2001);
-    assert_eq!(a.taskz().list().unwrap().len(), 2001);
-}
-
-#[test]
-fn ac_17_announced_length_above_64_mib_is_refused() {
-    for announced in [64u32 * 1024 * 1024 + 1, u32::MAX] {
-        let (mut a, ida) = device();
-        let keys = raw_keys();
-        let raw_id = Id::new();
-        trust_raw(&mut a, &keys, raw_id);
-        add_data(&mut a, "milk", "call plumber");
-        let before = state(&a);
-        let (listener, addr) = loopback();
-        let o = opts();
-        let (result, raw) = thread::scope(|s| {
-            let h = s.spawn(|| sync_serve(&listener, &mut a, &ida, &o));
-            let mut raw = trusted_raw_client(addr, &keys, raw_id);
-            raw.send_length(announced);
-            // Keep the socket open until the listener has answered.
-            (h.join().unwrap(), raw)
-        });
-        drop(raw);
-        match err_of(result) {
-            NetError::MessageTooLarge { size } => assert!(size > 64 * 1024 * 1024, "{size}"),
-            other => panic!("expected MessageTooLarge, got {other:?}"),
+/// IF-3 step 6: the caller dials the stored key, so another key at that address gets nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn if3_another_key_at_the_peer_address_receives_no_request() {
+    let a = device_with(
+        "Alice",
+        Options {
+            connect_timeout: Duration::from_millis(500),
+            ..opts()
+        },
+    )
+    .await;
+    let bob = raw_endpoint(ALPN, None).await;
+    let bob_device = Id::new();
+    trust_key(&mut a.lock(), bob_device, raw_key(&bob), "Bob");
+    a.add_data("milk", "call plumber");
+    let before = a.state();
+    let impostor = raw_endpoint(ALPN, None).await;
+    let addr = raw_socket(&impostor);
+    let serving = tokio::spawn(async move {
+        // A connection under the impostor's own key would have to complete here.
+        match impostor.accept().await {
+            Some(incoming) => incoming.await.is_ok(),
+            None => false,
         }
-        assert_eq!(state(&a), before);
-    }
+    });
+
+    let result = sync_at(&a, bob_device, Some(addr), all_merge()).await;
+
+    assert!(result.is_err());
+    assert_eq!(a.state(), before);
+    let reached = tokio::time::timeout(Duration::from_millis(200), serving).await;
+    assert!(
+        !matches!(reached, Ok(Ok(true))),
+        "the impostor was accepted"
+    );
+    // Control: the device that holds the stored key does receive the request.
+    let serve = async {
+        let mut raw = Raw::accept(&bob).await;
+        let request = raw.recv_json().await;
+        raw.send_json(&error_answer("internal")).await;
+        raw.wait_closed().await;
+        request
+    };
+    let call = sync_at(&a, bob_device, Some(raw_socket(&bob)), all_merge());
+    let (request, _) = tokio::join!(serve, call);
+    assert_eq!(request["type"], "sync");
 }
 
-#[test]
-fn ac_18_silent_client_times_out() {
-    let (mut a, ida) = device();
-    let (listener, addr) = loopback();
-    let _silent = TcpStream::connect(addr).unwrap();
-    let o = Options {
-        io_timeout: Duration::from_millis(200),
-        confirm_timeout: Duration::from_secs(5),
-    };
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_12_a_snapshot_of_another_device_is_a_protocol_error() {
+    let a = device("Alice").await;
+    a.add_data("milk", "call plumber");
+    let (endpoint, core, snapshot) = trusted_raw(&a).await;
+    let before = a.state();
+    let mut foreign = snapshot.clone();
+    foreign.device_id = Id::new();
+
+    let request = sync_request(core.device_id(), &foreign);
+    let answer = raw_call(&endpoint, a.node.addr(), &request).await;
+
+    assert_eq!(answer, error_answer("protocol"));
+    assert_eq!(a.state(), before);
+    // Control: the same caller with its own snapshot is served.
+    let request = sync_request(core.device_id(), &snapshot);
+    let answer = raw_call(&endpoint, a.node.addr(), &request).await;
+    assert_eq!(answer["type"], "synced", "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_13_a_large_database_converges() {
+    let (mut a, b) = paired().await;
+    {
+        let mut core = a.lock();
+        for n in 0..2000 {
+            core.taskz()
+                .add(NewTask {
+                    notes: Some(format!("{n:>10}{}", "long note ".repeat(100))),
+                    ..NewTask::new(format!("task {n}"))
+                })
+                .unwrap();
+        }
+    }
+    b.lock().taskz().add(NewTask::new("only on b")).unwrap();
+
+    sync(&b, &a).await;
+    synced_event(&mut a).await;
+
+    assert_converged(&a, &b);
+    assert_eq!(a.lock().taskz().list().unwrap().len(), 2001);
+    assert_eq!(b.lock().taskz().list().unwrap().len(), 2001);
+}
+
+/// A sync request whose decompressed size is above `size` bytes.
+fn bomb(size: usize) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(br#"{"type":"sync","pad":""#).unwrap();
+    let chunk = vec![b'a'; 64 * 1024];
+    for _ in 0..size.div_ceil(chunk.len()) {
+        encoder.write_all(&chunk).unwrap();
+    }
+    encoder.write_all(br#""}"#).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// Sends `bytes` as they are and expects `too_large`, a `Failed` event and no change.
+async fn assert_too_large(a: &mut Device, from: &iroh::Endpoint, bytes: &[u8]) {
+    let before = a.state();
+    let mut raw = Raw::connect(from, a.node.addr()).await;
+    raw.send_bytes(bytes).await;
+    assert_eq!(raw.recv_json().await, error_answer("too_large"));
+    raw.close();
+    let e = a.failure().await;
+    assert!(matches!(e, NetError::MessageTooLarge { .. }), "{e:?}");
+    assert_eq!(a.state(), before);
+}
+
+fn framed(body: &[u8]) -> Vec<u8> {
+    let mut bytes = (body.len() as u32).to_be_bytes().to_vec();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_14_a_trusted_caller_is_limited_to_64_mib() {
+    let mut a = device("Alice").await;
+    a.add_data("milk", "call plumber");
+    let (endpoint, _core, _) = trusted_raw(&a).await;
+
+    for announced in [(64 * MIB + 1) as u32, u32::MAX] {
+        assert_too_large(&mut a, &endpoint, &announced.to_be_bytes()).await;
+    }
+    assert_too_large(&mut a, &endpoint, &framed(&bomb(64 * MIB + 1))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_14_an_untrusted_caller_is_limited_to_64_kib() {
+    let mut a = device("Alice").await;
+    a.add_data("milk", "call plumber");
+    let stranger = raw_endpoint(ALPN, None).await;
+
+    let announced = (64 * 1024 + 1) as u32;
+    assert_too_large(&mut a, &stranger, &announced.to_be_bytes()).await;
+    let body = bomb(128 * 1024);
+    assert!(body.len() < 64 * 1024, "only the decompressed size is over");
+    assert_too_large(&mut a, &stranger, &framed(&body)).await;
+}
+
+/// IF-3 step 4: each error reason as the caller returns it.
+#[tokio::test(flavor = "multi_thread")]
+async fn if3_error_answers_give_the_matching_net_error() {
+    let a = device("Alice").await;
+    let endpoint = raw_endpoint(ALPN, None).await;
+    let peer = Id::new();
+    trust_key(&mut a.lock(), peer, raw_key(&endpoint), "Raw");
+    a.add_data("milk", "call plumber");
+    let before = a.state();
+
+    for reason in ["untrusted", "protocol", "too_large", "internal"] {
+        let serve = async {
+            let mut raw = Raw::accept(&endpoint).await;
+            let request = raw.recv_json().await;
+            assert_eq!(request["type"], "sync");
+            raw.send_json(&error_answer(reason)).await;
+            raw.wait_closed().await;
+        };
+        let call = sync_at(&a, peer, Some(raw_socket(&endpoint)), all_merge());
+        let (_, result) = tokio::join!(serve, call);
+        let e = err_of(result);
+        let matched = match reason {
+            "untrusted" => matches!(e, NetError::UntrustedPeer),
+            "protocol" => matches!(e, NetError::Protocol(_)),
+            "too_large" => matches!(e, NetError::MessageTooLarge { .. }),
+            _ => matches!(e, NetError::Remote(_)),
+        };
+        assert!(matched, "{reason}: {e:?}");
+    }
+    assert_eq!(a.state(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_15_a_silent_caller_times_out() {
+    let mut a = device_with(
+        "Alice",
+        Options {
+            hello_timeout: Duration::from_millis(200),
+            ..opts()
+        },
+    )
+    .await;
+    let stranger = raw_endpoint(ALPN, None).await;
+
     let start = Instant::now();
-    let result = sync_serve(&listener, &mut a, &ida, &o);
-    assert!(matches!(err_of(result), NetError::Timeout));
+    let _raw = Raw::connect(&stranger, a.node.addr()).await;
+    let e = a.failure().await;
+
+    assert!(matches!(e, NetError::Timeout), "{e:?}");
     assert!(
         start.elapsed() < Duration::from_secs(2),
         "{:?}",
@@ -234,123 +350,329 @@ fn ac_18_silent_client_times_out() {
     );
 }
 
-/// Two cores sharing one task, already merged without the network, then edited on both
-/// sides (B's edit being the more recent one).
-fn diverged_task() -> ((Core, Identity), (Core, Identity)) {
-    let ((mut a, ida), (mut b, idb)) = paired();
-    let id = a.taskz().add(NewTask::new("original")).unwrap().id;
-    let (sa, sb) = (a.export(&[]).unwrap(), b.export(&[]).unwrap());
-    let manual = |ack| MergeOptions {
-        strategies: all_merge(),
-        acked_seq: Some(ack),
-    };
-    b.merge(&sa, &manual(sb.seq)).unwrap();
-    a.merge(&sb, &manual(sa.seq)).unwrap();
-    assert_eq!(titles(&mut b), vec!["original"]);
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_15_a_trickling_caller_times_out_on_the_whole_message() {
+    let mut a = device_with(
+        "Alice",
+        Options {
+            hello_timeout: Duration::from_millis(200),
+            ..opts()
+        },
+    )
+    .await;
+    let stranger = raw_endpoint(ALPN, None).await;
 
-    thread::sleep(Duration::from_millis(5));
+    let start = Instant::now();
+    let mut raw = Raw::connect(&stranger, a.node.addr()).await;
+    // A 100-byte message, one byte every 150 ms: each pause is under the timeout.
+    let trickle = tokio::spawn(async move {
+        for byte in [0u8, 0, 0, 100].into_iter().chain([0u8; 100]) {
+            if raw.send.write_all(&[byte]).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        raw
+    });
+    let e = a.failure().await;
+
+    assert!(matches!(e, NetError::Timeout), "{e:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    trickle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_15_a_stalled_caller_does_not_delay_others() {
+    // A long hello timeout: a server handling one connection at a time could not answer B.
+    let a = device_with(
+        "Alice",
+        Options {
+            hello_timeout: Duration::from_secs(60),
+            ..opts()
+        },
+    )
+    .await;
+    let b = device("Bob").await;
+    a.trust(&b, "Bob");
+    b.trust(&a, "Alice");
+    a.add_data("milk", "call plumber");
+    let stranger = raw_endpoint(ALPN, None).await;
+    let mut raw = Raw::connect(&stranger, a.node.addr()).await;
+    raw.send_bytes(&[0]).await;
+
+    let start = Instant::now();
+    sync(&b, &a).await;
+
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_converged(&a, &b);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_16_a_serving_side_that_stops_answering_times_out() {
+    let a = device_with(
+        "Alice",
+        Options {
+            idle_timeout: Duration::from_millis(200),
+            ..opts()
+        },
+    )
+    .await;
+    let endpoint = raw_endpoint(ALPN, None).await;
+    let peer = Id::new();
+    trust_key(&mut a.lock(), peer, raw_key(&endpoint), "Raw");
+    a.add_data("milk", "call plumber");
+    let before = a.state();
+
+    // The connection is kept alive, unanswered, until the end of the test.
+    let serve = async {
+        let mut raw = Raw::accept(&endpoint).await;
+        let request = raw.recv_json().await;
+        (raw, request)
+    };
+    let call = async {
+        let start = Instant::now();
+        let result = sync_at(&a, peer, Some(raw_socket(&endpoint)), all_merge()).await;
+        (result, start.elapsed())
+    };
+    let ((_raw, request), (result, elapsed)) = tokio::join!(serve, call);
+
+    assert_eq!(request["type"], "sync");
+    let e = err_of(result);
+    assert!(matches!(e, NetError::Timeout), "{e:?}");
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert_eq!(a.state(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_17_a_peer_that_is_not_running_is_unreachable() {
+    let a = device_with(
+        "Alice",
+        Options {
+            connect_timeout: Duration::from_millis(500),
+            ..opts()
+        },
+    )
+    .await;
+    let peer = Id::new();
+    trust_key(
+        &mut a.lock(),
+        peer,
+        Identity::generate().public_key(),
+        "Bob",
+    );
+    // A bound socket that never answers: nothing else can take the port.
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    let start = Instant::now();
+    let result = sync_at(&a, peer, Some(silent.local_addr().unwrap()), all_merge()).await;
+
+    let e = err_of(result);
+    assert!(matches!(e, NetError::Unreachable), "{e:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// IF-1: with `Loopback` and no address, only a device paired since the start can be reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn if1_without_an_address_an_unpaired_session_peer_is_unreachable() {
+    let (a, b) = paired().await;
+
+    let result = sync_at(&b, a.device_id(), None, all_merge()).await;
+
+    let e = err_of(result);
+    assert!(matches!(e, NetError::Unreachable), "{e:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn if1_the_joiner_needs_no_address_after_pairing() {
+    let a = device("Alice").await;
+    let b = device("Bob").await;
+    let invite = within(a.node.invite()).await.unwrap();
+    within(b.node.join(&invite))
+        .await
+        .unwrap_or_else(|e| panic!("join: {e:?}"));
+    a.add_data("milk", "call plumber");
+
+    let report = sync_at(&b, a.device_id(), None, all_merge()).await;
+
+    report.map(|_| ()).unwrap_or_else(|e| panic!("sync: {e:?}"));
+    assert_converged(&a, &b);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn if1_an_unknown_peer_is_named_in_the_error() {
+    let a = device("Alice").await;
+    let stranger = Id::new();
+
+    let e = err_of(sync_at(&a, stranger, None, all_merge()).await);
+
+    assert!(
+        matches!(e, NetError::UnknownPeer(id) if id == stranger),
+        "{e:?}"
+    );
+}
+
+/// IF-3 step 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn if3_a_device_without_the_alpn_is_an_incompatible_protocol() {
+    let a = device("Alice").await;
+    let old = raw_endpoint(b"orgzr/1", None).await;
+    let peer = Id::new();
+    trust_key(&mut a.lock(), peer, raw_key(&old), "Old");
+    let addr = raw_socket(&old);
+    let serving = tokio::spawn(async move {
+        while let Some(incoming) = old.accept().await {
+            let _ = incoming.await;
+        }
+    });
+
+    let e = err_of(sync_at(&a, peer, Some(addr), all_merge()).await);
+
+    assert!(matches!(e, NetError::IncompatibleProtocol), "{e:?}");
+    serving.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_18_both_calling_at_once_succeed_and_converge() {
+    let (a, b) = paired().await;
+    for round in 0..3 {
+        a.add_data(&format!("milk {round}"), &format!("call {round}"));
+        b.add_data(&format!("bread {round}"), &format!("water {round}"));
+
+        let (from_a, from_b) = tokio::join!(try_sync(&a, &b), try_sync(&b, &a));
+        from_a
+            .map(|_| ())
+            .unwrap_or_else(|e| panic!("a, round {round}: {e:?}"));
+        from_b
+            .map(|_| ())
+            .unwrap_or_else(|e| panic!("b, round {round}: {e:?}"));
+
+        if !converged(&a, &b) {
+            sync(&a, &b).await;
+        }
+        assert_converged(&a, &b);
+        assert_eq!(a.lock().shopz().list().unwrap().len(), 2 * (round + 1));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_19_an_item_added_during_a_session_reaches_the_other_at_the_next_one() {
+    // B is first played by hand, then run as a node with the same key and database.
+    let dir = tempfile::tempdir().unwrap();
+    let key_file = dir.path().join("b.key");
+    let identity_b = Identity::load_or_create(&key_file).unwrap();
+    let secret: [u8; 32] = std::fs::read(&key_file).unwrap().try_into().unwrap();
+    let core_b = new_core("Bob");
+    let b_id = core_b.lock().unwrap().device_id();
+    let a = device("Alice").await;
+    trust_key(&mut a.lock(), b_id, identity_b.public_key(), "Bob");
+    trust_key(&mut core_b.lock().unwrap(), a.device_id(), a.key, "Alice");
+    a.add_data("milk", "call plumber");
+    let by_hand = raw_endpoint(ALPN, Some(secret)).await;
+    let addr = raw_socket(&by_hand);
+
+    let (node, a_id) = (a.node.clone(), b_id);
+    let session = tokio::spawn(async move {
+        node.sync_with(a_id, Some(addr), &[], all_merge())
+            .await
+            .map(|_| ())
+    });
+    let mut raw = Raw::accept(&by_hand).await;
+    let request = raw.recv_json().await;
+
+    // The whole request is received and not answered yet.
+    a.lock().shopz().add(NewItem::new("eggs", None)).unwrap();
+    assert!(
+        !session.is_finished(),
+        "the add returns before the session ends"
+    );
+
+    let theirs: Snapshot = serde_json::from_value(request["snapshot"].clone()).unwrap();
+    let ours = {
+        let mut core = core_b.lock().unwrap();
+        let plugs: Vec<&str> = theirs.plugs.iter().map(|p| p.id.as_str()).collect();
+        let mut ours = core.export(&plugs).unwrap();
+        ours.ack = Some(theirs.seq);
+        ours.strategies = theirs.strategies.clone();
+        core.merge(
+            &theirs,
+            &MergeOptions {
+                strategies: theirs.strategies.clone(),
+                acked_seq: Some(ours.seq),
+            },
+        )
+        .unwrap();
+        ours
+    };
+    raw.send_json(&json!({"type": "synced", "snapshot": ours}))
+        .await;
+    within(session)
+        .await
+        .unwrap()
+        .unwrap_or_else(|e| panic!("first session: {e:?}"));
+    within(by_hand.close()).await;
+
+    let names = |core: &mut orgzr_core::Core| {
+        let mut n: Vec<String> = core
+            .shopz()
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.name)
+            .collect();
+        n.sort();
+        n
+    };
+    assert_eq!(names(&mut core_b.lock().unwrap()), vec!["milk"]);
+    assert_eq!(
+        names(&mut a.lock()),
+        vec!["eggs", "milk"],
+        "kept on the caller"
+    );
+
+    let b = start(core_b, &identity_b, opts()).await;
+    sync(&a, &b).await;
+    assert_eq!(names(&mut b.lock()), vec!["eggs", "milk"]);
+    assert_converged(&a, &b);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac_20_the_caller_preferring_itself_wins_over_a_more_recent_edit() {
+    let (a, mut b) = paired().await;
+    let id = b.lock().taskz().add(NewTask::new("original")).unwrap().id;
+    sync(&a, &b).await;
+    synced_event(&mut b).await;
     let edit = |title: &str| TaskPatch {
         title: Some(title.to_string()),
         ..Default::default()
     };
-    a.taskz().update(id, edit("from a")).unwrap();
-    thread::sleep(Duration::from_millis(5));
-    b.taskz().update(id, edit("from b")).unwrap();
-    ((a, ida), (b, idb))
-}
+    a.lock()
+        .taskz()
+        .update(id, edit("from the caller"))
+        .unwrap();
+    // The other edit must carry a later timestamp.
+    std::thread::sleep(Duration::from_millis(5));
+    b.lock().taskz().update(id, edit("more recent")).unwrap();
 
-fn strategies(task: Strategy) -> BTreeMap<String, Strategy> {
-    let mut s = all_merge();
-    s.insert("taskz".to_string(), task);
-    s
-}
+    let mut strategies = all_merge();
+    strategies.insert("taskz".to_string(), Strategy::Prefer(a.device_id()));
+    sync_at(&a, b.device_id(), Some(b.socket()), strategies)
+        .await
+        .map(|_| ())
+        .unwrap_or_else(|e| panic!("sync: {e:?}"));
+    synced_event(&mut b).await;
 
-#[test]
-fn ac_19_initiator_prefers_itself_over_a_more_recent_responder_edit() {
-    // A is the initiator (client) and B the responder (server); B's edit is more recent.
-    let ((mut a, ida), (mut b, idb)) = diverged_task();
-    let (a_dev, b_dev) = (a.device_id(), b.device_id());
-    let (rs, rc) = run_sync(
-        (&mut b, &idb),
-        (&mut a, &ida),
-        b_dev,
-        strategies(Strategy::Prefer(a_dev)),
-        &opts(),
-    );
-    rs.unwrap_or_else(|e| panic!("server: {e:?}"));
-    rc.unwrap_or_else(|e| panic!("client: {e:?}"));
-    assert_eq!(titles(&mut a), vec!["from a"]);
-    assert_eq!(titles(&mut b), vec!["from a"]);
-}
-
-#[test]
-fn ac_19_responder_uses_the_initiators_strategies_not_its_own_defaults() {
-    // B is now the initiator and prefers A's value: both end with A's title.
-    let ((mut a, ida), (mut b, idb)) = diverged_task();
-    let a_dev = a.device_id();
-    let (rs, rc) = run_sync(
-        (&mut a, &ida),
-        (&mut b, &idb),
-        a_dev,
-        strategies(Strategy::Prefer(a_dev)),
-        &opts(),
-    );
-    rs.unwrap_or_else(|e| panic!("server: {e:?}"));
-    rc.unwrap_or_else(|e| panic!("client: {e:?}"));
-    assert_eq!(titles(&mut a), vec!["from a"]);
-    assert_eq!(titles(&mut b), vec!["from a"]);
-}
-
-#[test]
-fn ac_20_initiator_gone_before_snapshot_changes_nothing() {
-    let (mut a, ida) = device();
-    let keys = raw_keys();
-    let raw_id = Id::new();
-    trust_raw(&mut a, &keys, raw_id);
-    add_data(&mut a, "milk", "call plumber");
-    let before = state(&a);
-    let (listener, addr) = loopback();
-    let o = opts();
-    let result = thread::scope(|s| {
-        let h = s.spawn(|| sync_serve(&listener, &mut a, &ida, &o));
-        let raw = trusted_raw_client(addr, &keys, raw_id);
-        drop(raw); // close without sending the snapshot
-        h.join().unwrap()
-    });
-    assert!(result.is_err());
-    assert_eq!(state(&a), before);
-}
-
-#[test]
-fn ac_27_trickled_frame_times_out_as_a_whole() {
-    use std::io::Write;
-    let (mut a, ida) = device();
-    let (listener, addr) = loopback();
-    let o = Options {
-        io_timeout: Duration::from_millis(200),
-        confirm_timeout: Duration::from_secs(5),
-    };
-    let (result, elapsed) = thread::scope(|s| {
-        let h = s.spawn(|| {
-            let start = Instant::now();
-            let r = sync_serve(&listener, &mut a, &ida, &o);
-            (r, start.elapsed())
-        });
-        let mut stream = TcpStream::connect(addr).unwrap();
-        // Announce a 48-byte frame, then trickle one byte every 150 ms (each read() is
-        // under 200 ms, but the whole frame takes ~7 s).
-        let _ = stream.write_all(&48u16.to_be_bytes());
-        for _ in 0..48 {
-            if h.is_finished() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(150));
-            if stream.write_all(&[0u8]).is_err() {
-                break;
-            }
-        }
-        h.join().unwrap()
-    });
-    assert!(matches!(err_of(result), NetError::Timeout));
-    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    assert_eq!(titles(&mut a.lock()), vec!["from the caller"]);
+    assert_eq!(titles(&mut b.lock()), vec!["from the caller"]);
 }
