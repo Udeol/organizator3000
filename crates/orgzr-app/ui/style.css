@@ -36,6 +36,8 @@ header {
   justify-content: space-between;
   gap: 12px;
   padding: 16px 20px 4px;
+  /* The height of a header with buttons, on every screen. */
+  min-height: 64px;
   font-size: 13px;
 }
 
@@ -95,6 +97,8 @@ button.quiet { display: block; padding: 0 20px; color: var(--muted); font-size: 
   overflow-wrap: anywhere;
 }
 
+.messages:not(:empty) { margin-bottom: 6px; }
+
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: pre; }
 
 main { flex: 1; overflow-y: auto; padding: 8px 0 12px; }
@@ -113,6 +117,10 @@ footer { display: flex; flex-direction: column; align-items: center; padding: 8p
 ul { list-style: none; margin: 0; padding: 0; }
 
 li { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 8px 0 20px; }
+
+/* A word, unlike the cross of the list: it ends on the margin. */
+#peers li { padding-right: 20px; }
+#peers button { padding: 0; }
 
 li .name { flex: 1; overflow-wrap: anywhere; }
 
@@ -136,7 +144,10 @@ li.checked .item span { color: var(--muted); text-decoration: line-through; }
 
 main form { display: flex; flex-direction: column; align-items: flex-start; padding: 0 20px 16px; }
 
+main form button { padding: 0; }
+
 input {
+  padding: 0;
   width: 100%;
   min-height: 44px;
   border: 0;
@@ -150,7 +161,9 @@ input {
 
 input::placeholder { color: var(--muted); }
 
+/* A 2 px underline, drawn without moving what follows. */
 input:focus { border-bottom-color: var(--accent); }
+input:focus-visible { outline: none; box-shadow: 0 1px 0 var(--accent); }
 
 #add { padding: 8px 20px calc(12px + env(safe-area-inset-bottom)); }
 
