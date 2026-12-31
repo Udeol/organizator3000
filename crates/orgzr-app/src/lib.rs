@@ -6,7 +6,7 @@ mod error;
 use std::path::PathBuf;
 
 use orgzr_net::{Options, Reach};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindowBuilder};
 
 pub use backend::{
     AppEvent, Backend, DeviceView, ImportView, InviteView, ItemView, PeerView, SyncView,
@@ -157,6 +157,11 @@ pub fn run() {
             app.handle().plugin(tauri_plugin_barcode_scanner::init())?;
             let backend = start_backend(app);
             app.manage(AppState(backend));
+            // Built here, not by Tauri before `setup`: on Android a command from the page
+            // could arrive before the state is there.
+            for window in &app.config().app.windows {
+                WebviewWindowBuilder::from_config(app.handle(), window)?.build()?;
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use orgzr_core::kit::Id;
-use orgzr_core::shopz::{Item, NewItem, Source};
+use orgzr_core::shopz::{Item, NewItem, ShopzError, Source};
 use orgzr_core::{Core, CoreError, MergeReport, Strategy, TrustedPeer, valid_device_name};
 use orgzr_net::{Event, Identity, Invite, Node, Options, Reach, SharedCore, key_path};
 use qrcode::QrCode;
@@ -151,16 +151,14 @@ impl Backend {
     pub fn shop_set_checked(&self, id: &str, checked: bool) -> Result<Vec<ItemView>, AppError> {
         let id = parse_id(id)?;
         let mut core = self.core();
-        core.shopz()
-            .set_checked(id, checked)
-            .map_err(CoreError::from)?;
+        core.shopz().set_checked(id, checked).map_err(item_error)?;
         items(&mut core)
     }
 
     pub fn shop_remove(&self, id: &str) -> Result<Vec<ItemView>, AppError> {
         let id = parse_id(id)?;
         let mut core = self.core();
-        core.shopz().remove(id).map_err(CoreError::from)?;
+        core.shopz().remove(id).map_err(item_error)?;
         items(&mut core)
     }
 
@@ -319,6 +317,14 @@ fn trusted(core: &Core) -> Result<Vec<TrustedPeer>, AppError> {
     let mut peers = core.trusted_peers()?;
     peers.sort_by_key(|p| p.paired_at);
     Ok(peers)
+}
+
+/// An item that is gone is a wrong id, not a broken database.
+fn item_error(error: ShopzError) -> AppError {
+    match error {
+        ShopzError::ItemNotFound(_) => AppError::new("invalid_id"),
+        other => CoreError::from(other).into(),
+    }
 }
 
 fn parse_id(id: &str) -> Result<Id, AppError> {
