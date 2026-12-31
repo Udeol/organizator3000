@@ -37,8 +37,9 @@ then press one button to sync. This is the first version used for real by the ho
 - On Android, `tao` already installs the JNI context iroh needs (`ndk_glue.rs`). The app must not install it a
   second time.
 - What stays from `sync-network.md`: AC-1 to AC-6 (key file, core storage), AC-24, AC-25 and AC-28 (`name`,
-  `peer remove`). Every other criterion there is replaced by this spec, and its test removed or rewritten, `tests/hardening.rs` included. The kept tests are renamed `sn_ac_<n>_...`, so that
-  a number always means a criterion of this spec.
+  `peer remove`). Every other criterion there is replaced by this spec, and its test removed or rewritten,
+  `tests/hardening.rs` included. The kept tests are renamed `sn_ac_<n>_...`, so that a number always means a
+  criterion of this spec.
 
 ## Lots
 
@@ -181,7 +182,8 @@ confirmation), and two ways to pair:
   field to paste the link.
 
 **QR code**: the code, `Copier le lien` (the same invite text), the time left, `Annuler`. Closing the screen
-cancels the invite. Once paired, both devices show `Appairé avec <nom>` and run a first sync, started by the device that joined.
+cancels the invite. Once paired, both devices show `Appairé avec <nom>` and run a first sync, started by the
+device that joined.
 
 Default device name: the hostname on macOS (5b rule), `Téléphone Android` on Android.
 
