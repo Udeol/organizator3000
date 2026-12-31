@@ -1,17 +1,16 @@
-//! Network commands: device name, trusted peers, pairing and sync over the local network.
+//! Network commands: device name, trusted peers, pairing and sync.
 
-use std::io::{BufRead, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::future::Future;
+use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use clap::{Args, Subcommand};
 use orgzr_core::{Core, TrustedPeer};
-use orgzr_net::{Advertisement, Identity, Mode, Options, PairingRequest};
+use orgzr_net::{Event, Identity, Invite, Node, Options, Reach};
+use tokio::sync::mpsc::unbounded_channel;
 
 use crate::{AnyResult, parse_list, parse_strategies, print_report};
-
-const BROWSE_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Subcommand, Debug)]
 pub enum NameCommand {
@@ -25,38 +24,40 @@ pub enum PeerCommand {
     List,
     /// Stop trusting a peer (exact name, or the end of its device id).
     Remove { peer: String },
-    /// Wait for another device to pair with this one.
-    Listen(ListenArgs),
-    /// Pair with a device that is waiting (`peer listen`).
-    Pair(ConnectArgs),
+    /// Show an invite and wait for one device to join it (`peer join`).
+    Invite(ReachArgs),
+    /// Pair with the device that shows this invite.
+    Join {
+        invite: String,
+        #[command(flatten)]
+        reach: ReachArgs,
+    },
 }
 
 #[derive(Args, Debug)]
-pub struct ListenArgs {
-    /// Address to listen on.
-    #[arg(long, default_value = "0.0.0.0:0")]
-    listen: SocketAddr,
-    /// Do not advertise on the local network.
+pub struct ReachArgs {
+    /// Stay on this machine (127.0.0.1): no relay, no lookup.
     #[arg(long)]
-    no_mdns: bool,
+    loopback: bool,
 }
 
-#[derive(Args, Debug)]
-pub struct ConnectArgs {
-    /// Address of the other device (found through mDNS if omitted).
-    #[arg(long)]
-    addr: Option<SocketAddr>,
-    /// Do not browse the local network.
-    #[arg(long)]
-    no_mdns: bool,
+impl ReachArgs {
+    fn reach(&self) -> Reach {
+        if self.loopback {
+            Reach::Loopback
+        } else {
+            Reach::Internet
+        }
+    }
 }
 
 #[derive(Args, Debug)]
 pub struct WithArgs {
     /// Trusted peer: exact name, or the end of its device id.
     pub peer: String,
-    #[command(flatten)]
-    connect: ConnectArgs,
+    /// Reach the peer at this address of this machine (see `sync serve --loopback`).
+    #[arg(long, value_name = "IP:PORT")]
+    loopback: Option<SocketAddr>,
     /// Plugs to sync, comma-separated (all if omitted).
     #[arg(short, long)]
     plugs: Option<String>,
@@ -80,54 +81,66 @@ fn device_name(core: &Core) -> AnyResult<String> {
     })
 }
 
-/// The hostname if peers accept it as a device name, else "unnamed" (as in `orgzr-net` hellos).
+/// The hostname if peers accept it as a device name, else "unnamed" (as `orgzr-net` sends).
 fn default_name(hostname: &str) -> String {
     orgzr_core::valid_device_name(hostname)
         .unwrap_or("unnamed")
         .to_owned()
 }
 
-pub fn peer(core: &mut Core, db: &Path, command: PeerCommand) -> AnyResult<()> {
+pub fn peer(mut core: Core, db: &Path, command: PeerCommand) -> AnyResult<()> {
     match command {
-        PeerCommand::List => list(core)?,
+        PeerCommand::List => list(&core),
         PeerCommand::Remove { peer } => {
-            let peer = resolve_peer(core, &peer)?;
+            let peer = resolve_peer(&core, &peer)?;
             core.remove_peer(peer.device_id)?;
             println!("Removed {}.", peer.name);
+            Ok(())
         }
-        PeerCommand::Listen(args) => {
-            let (listener, _advert) = listen(core, &args, Mode::Pair)?;
-            let id = Identity::load_or_create(&orgzr_net::key_path(db))?;
-            let name = device_name(core)?;
-            let peer =
-                orgzr_net::pair_listen(&listener, core, &id, &name, &Options::default(), ask)?;
-            println!("Paired with {}.", peer.name);
-        }
-        PeerCommand::Pair(args) => {
-            let id = Identity::load_or_create(&orgzr_net::key_path(db))?;
-            let addr = match args.addr {
-                Some(addr) => addr,
-                None => find_pairing_listener(core, &args)?,
-            };
-            let name = device_name(core)?;
-            let peer = orgzr_net::pair_connect(addr, core, &id, &name, &Options::default(), ask)?;
-            println!("Paired with {}.", peer.name);
-        }
+        PeerCommand::Invite(args) => invite(core, db, args.reach()),
+        PeerCommand::Join { invite, reach } => join(core, db, &invite, reach.reach()),
     }
-    Ok(())
 }
 
-pub fn sync_serve(core: &mut Core, db: &Path, args: &ListenArgs) -> AnyResult<()> {
-    let (listener, _advert) = listen(core, args, Mode::Sync)?;
-    let id = Identity::load_or_create(&orgzr_net::key_path(db))?;
-    let report = orgzr_net::sync_serve(&listener, core, &id, &Options::default())?;
-    println!("Synced with {}.", report.peer.name);
-    print_report(&report.merge);
-    Ok(())
+fn invite(mut core: Core, db: &Path, reach: Reach) -> AnyResult<()> {
+    keep_default_name(&mut core)?;
+    on_network(async {
+        let node = start(core, db, reach).await?;
+        println!("{}", node.invite().await?);
+        serve_until(&node, |event| matches!(event, Event::Paired(_))).await;
+        node.close().await;
+        Ok(())
+    })
 }
 
-pub fn sync_with(core: &mut Core, db: &Path, args: WithArgs) -> AnyResult<()> {
-    let peer = resolve_peer(core, &args.peer)?;
+fn join(mut core: Core, db: &Path, invite: &str, reach: Reach) -> AnyResult<()> {
+    let invite: Invite = invite.parse()?;
+    keep_default_name(&mut core)?;
+    on_network(async {
+        let node = start(core, db, reach).await?;
+        let joined = node.join(&invite).await;
+        node.close().await;
+        println!("Paired with {}.", joined?.name);
+        Ok(())
+    })
+}
+
+pub fn sync_serve(core: Core, db: &Path, args: ReachArgs) -> AnyResult<()> {
+    on_network(async {
+        let node = start(core, db, args.reach()).await?;
+        if args.loopback {
+            for address in node.addr().ip_addrs() {
+                println!("Listening on {address}");
+            }
+        }
+        serve_until(&node, |event| matches!(event, Event::Synced(_))).await;
+        node.close().await;
+        Ok(())
+    })
+}
+
+pub fn sync_with(core: Core, db: &Path, args: WithArgs) -> AnyResult<()> {
+    let peer = resolve_peer(&core, &args.peer)?;
     let plugs = args.plugs.as_deref().map(parse_list).unwrap_or_default();
     let plugs: Vec<&str> = plugs.iter().map(String::as_str).collect();
     let known: Vec<String> = core.export(&[])?.plugs.into_iter().map(|p| p.id).collect();
@@ -138,23 +151,70 @@ pub fn sync_with(core: &mut Core, db: &Path, args: WithArgs) -> AnyResult<()> {
         .into_iter()
         .filter(|k| plugs.is_empty() || plugs.contains(&k.as_str()))
         .collect();
-    let id = Identity::load_or_create(&orgzr_net::key_path(db))?;
-    let addr = match args.connect.addr {
-        Some(addr) => addr,
-        None => find_sync_listener(&peer, &args.connect)?,
-    };
     let strategies = parse_strategies(&args.strategy, &all, core.device_id(), peer.device_id)?;
-    let report = orgzr_net::sync_connect(
-        addr,
-        core,
-        &id,
-        peer.device_id,
-        &plugs,
-        strategies,
-        &Options::default(),
-    )?;
-    println!("Synced with {}.", report.peer.name);
-    print_report(&report.merge);
+    let reach = ReachArgs {
+        loopback: args.loopback.is_some(),
+    }
+    .reach();
+    on_network(async {
+        let node = start(core, db, reach).await?;
+        let report = node
+            .sync_with(peer.device_id, args.loopback, &plugs, strategies)
+            .await;
+        node.close().await;
+        print_event(&Event::Synced(report?));
+        Ok(())
+    })
+}
+
+/// The runtime exists for the network commands only; the rest of the CLI is blocking.
+fn on_network(command: impl Future<Output = AnyResult<()>>) -> AnyResult<()> {
+    tokio::runtime::Runtime::new()?.block_on(command)
+}
+
+async fn start(core: Core, db: &Path, reach: Reach) -> AnyResult<Node> {
+    let id = Identity::load_or_create(&orgzr_net::key_path(db))?;
+    let core = Arc::new(Mutex::new(core));
+    Ok(Node::start(core, &id, reach, Options::default()).await?)
+}
+
+/// Serves and prints what happens, until an event ends the command.
+async fn serve_until(node: &Node, ends: fn(&Event) -> bool) {
+    let (sender, mut events) = unbounded_channel();
+    let serving = node.serve(move |event| {
+        let _ = sender.send(event);
+    });
+    let printing = async {
+        while let Some(event) = events.recv().await {
+            print_event(&event);
+            if ends(&event) {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = serving => {}
+        () = printing => {}
+    }
+}
+
+fn print_event(event: &Event) {
+    match event {
+        Event::Paired(peer) => println!("Paired with {}.", peer.name),
+        Event::Synced(report) => {
+            println!("Synced with {}.", report.peer.name);
+            print_report(&report.merge);
+        }
+        Event::Failed(e) => eprintln!("Connection failed: {e}"),
+    }
+}
+
+/// Peers are sent the stored name: store the one `name` shows, so that both say the same.
+fn keep_default_name(core: &mut Core) -> AnyResult<()> {
+    if core.device_name()?.is_none() {
+        let name = device_name(core)?;
+        core.set_device_name(&name)?;
+    }
     Ok(())
 }
 
@@ -214,86 +274,6 @@ fn resolve_peer(core: &Core, input: &str) -> AnyResult<TrustedPeer> {
             Err(format!("'{input}' matches several peers: {}", names.join(", ")).into())
         }
     }
-}
-
-/// Binds, prints the address, and advertises until the returned guard is dropped.
-fn listen(
-    core: &Core,
-    args: &ListenArgs,
-    mode: Mode,
-) -> AnyResult<(TcpListener, Option<Advertisement>)> {
-    let listener = TcpListener::bind(args.listen)?;
-    let local = reachable(listener.local_addr()?);
-    println!("Listening on {local}");
-    let advert = if args.no_mdns {
-        None
-    } else {
-        let name = device_name(core)?;
-        Some(orgzr_net::advertise(
-            &name,
-            core.device_id(),
-            mode,
-            local.port(),
-        )?)
-    };
-    Ok((listener, advert))
-}
-
-/// Replaces a wildcard IPv4 address by the one the OS uses to reach the outside, else loopback.
-// shortcut: IPv6 wildcard is printed as is, when `--listen [::]` matters.
-fn reachable(addr: SocketAddr) -> SocketAddr {
-    if !addr.ip().is_ipv4() || !addr.ip().is_unspecified() {
-        return addr;
-    }
-    // Connecting a UDP socket sends nothing; it only makes the OS pick a source address.
-    let outbound = std::net::UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| s.connect("192.0.2.1:9").map(|()| s))
-        .and_then(|s| s.local_addr())
-        .map(|a| a.ip())
-        .unwrap_or_else(|_| std::net::Ipv4Addr::LOCALHOST.into());
-    SocketAddr::new(outbound, addr.port())
-}
-
-fn find_pairing_listener(core: &Core, args: &ConnectArgs) -> AnyResult<SocketAddr> {
-    let mut found = browse(Mode::Pair, args)?;
-    found.retain(|f| f.device_id != core.device_id());
-    match found.as_slice() {
-        [one] => Ok(one.addr),
-        [] => Err("no device in pairing mode found".into()),
-        many => {
-            let names: Vec<&str> = many.iter().map(|f| f.name.as_str()).collect();
-            Err(format!(
-                "several devices in pairing mode ({}): use --addr",
-                names.join(", ")
-            )
-            .into())
-        }
-    }
-}
-
-fn find_sync_listener(peer: &TrustedPeer, args: &ConnectArgs) -> AnyResult<SocketAddr> {
-    browse(Mode::Sync, args)?
-        .into_iter()
-        .find(|f| f.device_id == peer.device_id)
-        .map(|f| f.addr)
-        .ok_or_else(|| format!("{} is not listening (use --addr)", peer.name).into())
-}
-
-fn browse(mode: Mode, args: &ConnectArgs) -> AnyResult<Vec<orgzr_net::Found>> {
-    if args.no_mdns {
-        return Err("--no-mdns needs --addr".into());
-    }
-    Ok(orgzr_net::browse(mode, BROWSE_WAIT)?)
-}
-
-/// Shows the code and asks the user whether the other device shows the same one.
-fn ask(request: &PairingRequest) -> bool {
-    println!("Pairing with {}. Code: {}", request.peer_name, request.code);
-    print!("Same code on the other device? [y/N] ");
-    let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    let _ = std::io::stdin().lock().read_line(&mut answer);
-    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
 #[cfg(test)]
@@ -364,18 +344,6 @@ mod tests {
         let core = core_with_peers(&[("Bob", BOB), ("Eve", EVE)]);
         assert_eq!(super::resolve_peer(&core, BOB).unwrap().name, "Bob");
         assert_eq!(super::resolve_peer(&core, EVE).unwrap().name, "Eve");
-    }
-
-    #[test]
-    fn wildcard_listen_address_is_replaced_by_a_usable_one() {
-        let fixed: std::net::SocketAddr = "127.0.0.1:4000".parse().unwrap();
-        assert_eq!(super::reachable(fixed), fixed);
-        let wildcard: std::net::SocketAddr = "0.0.0.0:4000".parse().unwrap();
-        let shown = super::reachable(wildcard);
-        assert!(!shown.ip().is_unspecified());
-        assert_eq!(shown.port(), 4000);
-        let v6: std::net::SocketAddr = "[::]:4000".parse().unwrap();
-        assert_eq!(super::reachable(v6), v6);
     }
 
     #[test]

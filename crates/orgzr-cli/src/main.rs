@@ -47,7 +47,7 @@ enum Command {
     /// Household tasks.
     #[command(subcommand)]
     Task(TaskCommand),
-    /// Sync with another device: over the local network (pair once, then `serve` / `with`), or
+    /// Sync with another device: over the network (pair once, then `serve` / `with`), or
     /// through snapshot files.
     #[command(subcommand)]
     Sync(SyncCommand),
@@ -56,7 +56,7 @@ enum Command {
         #[command(subcommand)]
         command: Option<net::NameCommand>,
     },
-    /// Trusted devices and pairing over the local network.
+    /// Trusted devices and pairing.
     #[command(subcommand)]
     Peer(net::PeerCommand),
 }
@@ -86,12 +86,12 @@ enum SyncCommand {
         #[arg(short, long)]
         strategy: Vec<String>,
     },
-    /// Wait for a paired device and sync with it over the local network.
+    /// Wait for a paired device and sync with it.
     ///
     /// The calling device chooses the strategies, and they apply here too: `mirror-*` makes
     /// this device an exact copy of the caller (deletions included) or the reverse. Pair
     /// only devices you trust with all your data.
-    Serve(net::ListenArgs),
+    Serve(net::ReachArgs),
     /// Sync with a paired device that runs `sync serve`.
     With(net::WithArgs),
 }
@@ -292,9 +292,9 @@ fn run(cli: Cli) -> AnyResult<()> {
         Command::Mealz(command) => mealz(&mut core, command),
         Command::Shop(command) => shop(&mut core, command),
         Command::Task(command) => task(&mut core, command),
-        Command::Sync(command) => sync(&mut core, &path, command),
+        Command::Sync(command) => sync(core, &path, command),
         Command::Name { command } => net::name(&mut core, command),
-        Command::Peer(command) => net::peer(&mut core, &path, command),
+        Command::Peer(command) => net::peer(core, &path, command),
     }
 }
 
@@ -466,7 +466,7 @@ fn shop(core: &mut Core, command: ShopCommand) -> AnyResult<()> {
     Ok(())
 }
 
-fn sync(core: &mut Core, db: &Path, command: SyncCommand) -> AnyResult<()> {
+fn sync(mut core: Core, db: &Path, command: SyncCommand) -> AnyResult<()> {
     match command {
         SyncCommand::Export { output, plugs } => {
             let plugs = plugs.as_deref().map(parse_list).unwrap_or_default();
@@ -522,7 +522,7 @@ fn sync(core: &mut Core, db: &Path, command: SyncCommand) -> AnyResult<()> {
             )?;
             print_report(&report);
         }
-        SyncCommand::Serve(args) => net::sync_serve(core, db, &args)?,
+        SyncCommand::Serve(args) => net::sync_serve(core, db, args)?,
         SyncCommand::With(args) => net::sync_with(core, db, args)?,
     }
     Ok(())
