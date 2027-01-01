@@ -889,6 +889,12 @@ fn trusted_peers_are_replaced_by_device_id_or_key() {
 #[test]
 fn plug_ids_name_every_plug_of_an_export() {
     let core = Core::open_in_memory().unwrap();
-    let exported: Vec<String> = core.export(&[]).unwrap().plugs.into_iter().map(|p| p.id).collect();
+    let exported: Vec<String> = core
+        .export(&[])
+        .unwrap()
+        .plugs
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
     assert_eq!(core.plug_ids().collect::<Vec<_>>(), exported);
 }
