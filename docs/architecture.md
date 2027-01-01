@@ -118,11 +118,11 @@ Sync is not built yet, but the data model must not block it:
 - each row carries `updated_at` and the originating device ID;
 - deletes are soft (tombstones), so they can propagate to other devices.
 
-### Sync: peer-to-peer, no server, on demand
-Sync is a deliberate snapshot reconciliation, not a continuous stream: household
-members decide to reconcile some plugs (typically meals and shopping) and press a
-button on both devices. Between two syncs, each device edits offline, so merges must
-handle many concurrent edits.
+### Sync: peer-to-peer, no server, each device receives
+Contract: `docs/specs/receive-sync.md`. To sync is to receive: a device fetches the data of another one and merges it
+here. Nothing changes on the other side, so no device can modify another. By hand by default; in automatic, the app
+receives when it opens, when it comes back, and when a paired device announces that it changed. Between two
+receptions, each device edits offline, so merges must handle many concurrent edits.
 
 Merge granularity is the column, so if one device renames a card while the other
 toggles `joker`, both edits survive. Ingredient order is not meaningful, so concurrent
@@ -135,32 +135,26 @@ reorderings need no special care.
   open keep it up to date for every shared table: plugs write plain SQL. They are
   dropped before migrations (a trigger naming a column blocks `DROP COLUMN`) and
   recreated after; values without a clock get one from their row.
-- **Snapshots.** A sync exchanges full snapshots of the chosen plugs (rows and clocks,
-  JSON). Household data is small; deltas can come later.
-- **Changed since last sync** is judged by sequence numbers against marks kept per
-  (peer, plug) in `_orgzr_peers`, never by timestamps (phone clocks drift), and a value
-  received from a peer is never reported back to it as a change. Marks move only for
-  plugs actually exchanged.
-- **Agreed marks.** Each snapshot carries the sender's marks; the receiver uses, for
-  each mark, the lower of its belief and the sender's. Both sides thus decide from the
-  same marks even after a lost reply or a one-way import; the cost is a few more
-  conflicts, resolved identically on both sides.
-- **Symmetric decisions.** Both devices export first, then each merges the other's
-  snapshot with the same strategies. Every decision depends only on data both sides
-  see mirrored, so both end in the same state.
-- **Strategies, per plug:**
-  - `merge`: keep both sides' changes; a column changed on both takes the most recent
-    value (timestamp, then device id);
-  - `prefer(device)`: same, but a column changed on both takes that device's value;
-  - `mirror(device)`: the other device becomes an exact copy, deletions included.
-  A column changed on one side only always wins, even with an older timestamp.
+- **Snapshots.** A device gives a full snapshot of the chosen plugs (rows and clocks, JSON). Household data is small;
+  deltas can come later.
+- **The most recent write wins**, column by column: greatest (timestamp, device id, value). The rule needs nothing but
+  the two writes, so devices agree whatever the order and the direction of the receptions. Marks agreed by both sides
+  do not work here: a device that only gives never knows what was received.
+- **Against the most recent write, write again.** When a rule keeps an older value (an edit against a deletion, a
+  preferred device), the value is stamped just after the one it beats. Without this, three devices do not always agree.
+- **Changed since the last reception** is only used by `prefer` and to count conflicts. It is judged by sequence numbers
+  against the mark kept per (peer, plug) in `_orgzr_peers`; a value received from a peer is not a change for it.
+- **Strategies, per plug**, applied by the device that receives, to itself:
+  - `merge`: the rule above;
+  - `prefer(device)`: same, but a column changed on both sides takes that device's value;
+  - `mirror(device)`: this device becomes an exact copy, deletions included.
 - **An edit beats a deletion** (merge and prefer): a row deleted on one side and edited
   on the other stays alive. A deleted card whose ingredient was edited elsewhere stays
   deleted (the card itself was not edited).
 - Concurrent additions of the same thing ("milk" on both phones) give two rows: their
   ids differ. Deduplication is a UI concern, later.
-- Known limit: a device whose clock is far ahead wins `merge` conflicts on columns it
-  touched. A hybrid logical clock can replace timestamps later.
+- Known limit: a device whose clock is far ahead wins on the columns it touched, until they are edited again (an edit is
+  always stamped after the value it replaces).
 
 ### Transport and pairing
 Built (release 0.1, `orgzr-net`, used by the CLI and the app). Contract:
@@ -176,8 +170,8 @@ Built (release 0.1, `orgzr-net`, used by the CLI and the app). Contract:
   without guarantee; a self-hosted relay can replace them.
 - **Pairing by invite** (QR code or text). It carries the address and public key of the device
   that shows it, and a one-time secret that expires.
-- **One request, one answer** per connection, gzipped JSON, with size limits and timeouts. An
-  unknown key can send at most 64 KiB.
+- **One request, one answer** per connection, gzipped JSON, with size limits and timeouts. A
+  request is at most 64 KiB; only the snapshot answered can be larger.
 - Both devices must be online at the same time.
 
 Trial of 2026-12-30 (iroh 1.7.0, throwaway program, Mac and Android emulator):
