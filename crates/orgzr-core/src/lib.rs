@@ -252,6 +252,11 @@ impl Core {
         &self.newer_schema
     }
 
+    /// The plugs of this database, as `export` and the merge strategies name them.
+    pub fn plug_ids(&self) -> impl Iterator<Item = &'static str> {
+        self.plugs.iter().map(|manifest| manifest.id)
+    }
+
     /// Snapshot of the shared tables of `plugs` (all plugs if empty), to send to a peer.
     pub fn export(&self, plugs: &[&str]) -> Result<Snapshot> {
         let manifests: Vec<&Manifest> = self.plugs.iter().collect();

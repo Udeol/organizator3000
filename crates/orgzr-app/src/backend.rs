@@ -278,7 +278,7 @@ impl Backend {
         let node = self.node()?;
         let mut peers = trusted(&self.core())?;
         peers.retain(|p| id.is_none_or(|id| p.device_id.to_string() == id));
-        let strategies = merge_everything(&self.core())?;
+        let strategies = merge_everything(&self.core());
         let mut views = Vec::new();
         for peer in peers {
             let received = node
@@ -469,9 +469,10 @@ fn parse_id(id: &str) -> Result<Id, AppError> {
 }
 
 /// The core merges only the plugs that have a strategy, so each one is named.
-fn merge_everything(core: &Core) -> Result<BTreeMap<String, Strategy>, AppError> {
-    let plugs = core.export(&[])?.plugs;
-    Ok(plugs.into_iter().map(|p| (p.id, Strategy::Merge)).collect())
+fn merge_everything(core: &Core) -> BTreeMap<String, Strategy> {
+    core.plug_ids()
+        .map(|id| (id.to_owned(), Strategy::Merge))
+        .collect()
 }
 
 /// The core only says why a plug was skipped in words.
@@ -497,7 +498,7 @@ mod tests {
         let theirs = Core::open_in_memory().unwrap();
         let mut snapshot = theirs.export(&["shopz"]).unwrap();
         let options = MergeOptions {
-            strategies: merge_everything(&ours).unwrap(),
+            strategies: merge_everything(&ours),
         };
         let same = ours.merge(&snapshot, &options).unwrap();
         assert_eq!(status_of(&same), "ok");
