@@ -1,6 +1,6 @@
 // Draws the state of logic.js and forwards what the user does. No rule of the app lives here.
 import { refused, scan } from "./camera.js";
-import { createApp, pickLanguage, shortcut, translate } from "./logic.js";
+import { cameraWanted, createApp, pickLanguage, shortcut, shortcutHint, translate } from "./logic.js";
 import { openCamera } from "./viewfinder.js";
 
 const { core, event, app: tauriApp } = window.__TAURI__;
@@ -14,8 +14,8 @@ const dates = new Intl.DateTimeFormat(language, { dateStyle: "medium" });
 // What is on screen, to redraw only what changed: a redraw loses the focus and the selection.
 const drawn = {};
 let ticking;
-// The same condition as the two columns of style.css.
-const computerLayout = matchMedia("(min-width: 700px) and (min-height: 480px)");
+// The two columns of style.css, with a mouse: on a tablet, typing would open the keyboard.
+const typingLayout = matchMedia("(min-width: 700px) and (min-height: 480px) and (hover: hover)");
 
 function element(tag, props, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -148,32 +148,64 @@ function drawInvite({ invite }) {
 // Each scan has its number: leaving the camera moves on, and the older scan closes it.
 let scanNumber = 0;
 const pause = () => new Promise((resolve) => setTimeout(resolve, 100));
+// The camera is open, or was stopped because the app went to the background.
+let live = false;
+let suspended = false;
 
 function showCamera(on) {
   $("viewfinder").hidden = !on;
   $("paste").hidden = on;
   $("paste-instead").hidden = !on;
+  if (!on) live = false;
 }
 
 function stopScan() {
   scanNumber += 1;
+  suspended = false;
   showCamera(false);
+}
+
+function suspend() {
+  stopScan();
+  suspended = true;
+}
+
+// Only an open camera is stopped: Android's permission dialog may hide the page too, and stopping
+// the opening would lose a refusal, then ask again on every return.
+function followVisibility() {
+  if (document.hidden) {
+    if (live) suspend();
+  } else if (suspended && cameraWanted(app.state)) {
+    scanInvite();
+  }
+}
+
+async function openViewfinder(wanted) {
+  const camera = await openCamera($("viewfinder"), wanted);
+  if (!wanted()) return camera;
+  // Opened after the app went to the background.
+  if (document.hidden) suspend();
+  else live = true;
+  return camera;
 }
 
 async function scanInvite() {
   const mine = ++scanNumber;
   const wanted = () => mine === scanNumber;
+  suspended = false;
   showCamera(true);
   let text;
   try {
     text = await scan({
-      open: () => openCamera($("viewfinder"), wanted),
+      open: () => openViewfinder(wanted),
       read: (image) => core.invoke("read_code", image),
       pause,
       wanted,
     });
   } catch (error) {
     if (!wanted()) return;
+    // The video may refuse to play in the background. A refusal is never asked again.
+    if (document.hidden && !refused(error)) return suspend();
     showCamera(false);
     app.notice(refused(error) ? "join.camera_denied" : "join.camera_failed");
     return;
@@ -199,11 +231,11 @@ function arrive(screen) {
   stopScan();
   markSection(screen);
   // On a computer, the list is ready to type; on a phone that would open the keyboard.
-  const typing = screen === "list" && computerLayout.matches;
+  const typing = screen === "list" && typingLayout.matches;
   (typing ? $("item") : $(`screen-${screen}`).querySelector("h1")).focus();
   if (screen !== "join") return;
   $("invite-text").value = "";
-  if (android) scanInvite();
+  if (android && cameraWanted(app.state)) scanInvite();
 }
 
 function render(state) {
@@ -231,9 +263,8 @@ function translatePage() {
   for (const node of document.querySelectorAll("[data-i18n-aria-label]")) {
     node.setAttribute("aria-label", t(node.dataset.i18nAriaLabel));
   }
-  const command = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl+";
   for (const node of document.querySelectorAll("[data-shortcut]")) {
-    node.title = command + node.dataset.shortcut;
+    node.title = shortcutHint(node.dataset.shortcut, navigator);
   }
 }
 
@@ -284,7 +315,11 @@ const ACTIONS = {
   sync: () => app.pressSync(),
   list: () => show("list"),
   devices: () => show("devices"),
-  back: () => app.back(),
+  back() {
+    // A name being typed is dropped: leaving the field would send it.
+    $("name").value = app.state.device.name;
+    app.back();
+  },
 };
 
 // While the confirmation is open, Escape is its own and closes it.
@@ -314,12 +349,14 @@ const android = /Android/.test(navigator.userAgent);
 translatePage();
 
 for (const button of document.querySelectorAll("[data-open]")) {
-  button.addEventListener("click", () => app.open(button.dataset.open));
+  const open = button.closest("#sidebar") ? show : app.open;
+  button.addEventListener("click", () => open(button.dataset.open));
 }
 for (const button of document.querySelectorAll(".sync")) {
   button.addEventListener("click", ACTIONS.sync);
 }
 document.addEventListener("keydown", onKey);
+document.addEventListener("visibilitychange", followVisibility);
 $("clear").addEventListener("click", () => app.clearChecked());
 $("from-plan").addEventListener("click", () => app.addFromPlan());
 $("copy").addEventListener("click", copyLink);
