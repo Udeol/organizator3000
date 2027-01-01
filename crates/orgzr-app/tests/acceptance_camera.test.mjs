@@ -1,6 +1,7 @@
 // spec: docs/specs/desktop-and-camera.md
 // Acceptance tests of the scan loop (IF-9): `scan` and `refused` from ui/camera.js, with a fake
-// camera, reader and user. Run with `node --test`.
+// camera, reader and user, and of the camera of the page: `openCamera` from ui/viewfinder.js, with
+// fake browser globals. Run with `node --test`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -150,4 +151,86 @@ test("test_ac61_any_other_failure_is_not_a_refusal", async () => {
   assert.equal(refused(new DOMException("x", "NotFoundError")), false);
   assert.equal(refused(new DOMException("x", "NotReadableError")), false);
   assert.equal(refused(new Error("x")), false);
+});
+
+function fakeStream() {
+  const track = {
+    kind: "video",
+    readyState: "live",
+    stops: 0,
+    stop() {
+      this.stops++;
+      this.readyState = "ended";
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const tracks = () => [track];
+  return { track, getTracks: tracks, getVideoTracks: tracks };
+}
+
+/** A `video` element that has an image, 4 x 2 pixels, as soon as it is given a stream. */
+const fakeVideo = () => ({ srcObject: null, videoWidth: 4, videoHeight: 2, async play() {} });
+
+/**
+ * Opens the camera of the page with a fake `navigator.mediaDevices` and `document`, which stay in
+ * place until the end of the test `t`.
+ */
+async function openFake(t, video, stream) {
+  const context = {
+    canvas: null,
+    drawImage() {},
+    getImageData: (x, y, width, height) => ({ data: new Uint8ClampedArray(4 * width * height) }),
+  };
+  const globals = {
+    navigator: { mediaDevices: { getUserMedia: async () => stream } },
+    document: {
+      createElement() {
+        const canvas = { width: 0, height: 0, getContext: () => context };
+        context.canvas = canvas;
+        return canvas;
+      },
+    },
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    const before = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+    t.after(() => {
+      if (before) Object.defineProperty(globalThis, name, before);
+      else delete globalThis[name];
+    });
+  }
+  const { openCamera } = await import(new URL("../ui/viewfinder.js", import.meta.url));
+  return openCamera(video, () => true);
+}
+
+test("test_ac66_a_frame_of_an_ended_video_track_throws", async (t) => {
+  const stream = fakeStream();
+  const device = await openFake(t, fakeVideo(), stream);
+  assert.equal(device.frame()?.width, 2, "no image while the track is live");
+  // Taken by the system or another app: ended without `stop()`, the last image still there.
+  stream.track.readyState = "ended";
+  assert.throws(() => device.frame());
+});
+
+test("test_ac67_close_stops_the_tracks_and_takes_the_image_off_the_screen", async (t) => {
+  const stream = fakeStream();
+  const video = fakeVideo();
+  const device = await openFake(t, video, stream);
+  assert.equal(video.srcObject, stream);
+  device.close();
+  assert.equal(stream.track.stops, 1);
+  assert.equal(video.srcObject, null);
+});
+
+test("test_ac67_close_leaves_the_stream_of_a_later_camera_on_the_screen", async (t) => {
+  const stream = fakeStream();
+  const video = fakeVideo();
+  const device = await openFake(t, video, stream);
+  const later = fakeStream();
+  video.srcObject = later;
+  device.close();
+  assert.equal(stream.track.stops, 1);
+  assert.equal(video.srcObject, later);
+  assert.equal(later.track.stops, 0);
 });

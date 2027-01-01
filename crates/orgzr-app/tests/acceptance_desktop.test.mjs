@@ -1,6 +1,6 @@
 // spec: docs/specs/desktop-and-camera.md
-// Acceptance tests of the keyboard shortcuts (IF-11, `shortcut` from ui/logic.js) and of the build
-// files. Run with `node --test`.
+// Acceptance tests of the keyboard shortcuts (IF-11, `shortcut` from ui/logic.js), of sync without a
+// paired device (`createApp` with a fake `invoke`) and of the build files. Run with `node --test`.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -64,6 +64,58 @@ test("test_ac62_anything_else_answers_null", async () => {
   ]) {
     assert.equal(press(...keys), null, keys.join(" + "));
   }
+});
+
+async function settle() {
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+/** A started app with no paired device, on the list, and the commands it has invoked. */
+async function unpaired() {
+  const { createApp } = await import(new URL("ui/logic.js", app));
+  const answers = {
+    shop_list: [],
+    peers: [],
+    device: { name: "Alice", sync_error: null },
+    invite_start: { svg: "<svg></svg>", text: "orgzr1:abc", expires_at: 1_700_000_300_000 },
+    invite_cancel: null,
+  };
+  const invoked = [];
+  const started = createApp({
+    invoke: async (command) => {
+      invoked.push(command);
+      if (!(command in answers)) throw new Error(`unexpected command ${command}`);
+      return structuredClone(answers[command]);
+    },
+    listen: async () => () => {},
+    confirm: async () => true,
+  });
+  await started.start();
+  await settle();
+  return { app: started, invoked };
+}
+
+for (const screen of ["devices", "invite", "join"]) {
+  test(`test_ac65_sync_without_a_paired_device_stays_on_${screen}`, async () => {
+    const run = await unpaired();
+    await run.app.open(screen);
+    await settle();
+    assert.equal(run.app.state.screen, screen);
+    const before = run.invoked.length;
+    await run.app.pressSync();
+    await settle();
+    assert.equal(run.app.state.screen, screen);
+    assert.deepEqual(run.invoked.slice(before), []);
+  });
+}
+
+test("test_ac65_sync_without_a_paired_device_opens_devices_from_the_list", async () => {
+  const run = await unpaired();
+  assert.equal(run.app.state.screen, "list");
+  await run.app.pressSync();
+  await settle();
+  assert.equal(run.app.state.screen, "devices");
+  assert.ok(!run.invoked.includes("sync_now"));
 });
 
 test("test_ac63_the_window_is_960_by_680_and_at_least_720_by_480", () => {
