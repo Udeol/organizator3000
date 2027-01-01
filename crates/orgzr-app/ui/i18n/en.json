@@ -40,7 +40,7 @@
   "settings.manual": "Manual",
   "settings.manual_hint": "Changes are received on request.",
   "settings.auto": "Automatic",
-  "settings.auto_hint": "Received on opening, on returning to the app and when another device has something new.",
+  "settings.auto_hint": "Received on opening, on returning to the app and on each change of another device.",
   "settings.labels": "Sidebar labels",
   "settings.labels_hidden": "Hidden",
   "settings.labels_shown": "Shown",

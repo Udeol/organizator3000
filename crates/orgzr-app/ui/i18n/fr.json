@@ -40,7 +40,7 @@
   "settings.manual": "Manuelle",
   "settings.manual_hint": "Les changements sont reçus sur demande.",
   "settings.auto": "Automatique",
-  "settings.auto_hint": "Réception à l'ouverture, au retour dans l'application et quand un autre appareil a du nouveau.",
+  "settings.auto_hint": "Réception à l'ouverture, au retour dans l'application et à chaque changement d'un autre appareil.",
   "settings.labels": "Libellés de la barre",
   "settings.labels_hidden": "Masqués",
   "settings.labels_shown": "Affichés",
