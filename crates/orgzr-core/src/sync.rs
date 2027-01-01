@@ -50,6 +50,9 @@ const TRIGGER_PREFIX: &str = "_orgzr_clock_";
 const NEXT_SEQ: &str = "(SELECT COALESCE(MAX(seq), 0) + 1 FROM _orgzr_clock)";
 /// Snapshot format version, bumped on incompatible changes to [`Snapshot`].
 pub const FORMAT: u32 = 2;
+/// Latest clock accepted from a peer: near the limit of an integer, the next local edit would
+/// break the database.
+const MAX_TS: i64 = 1 << 53;
 
 // --- Public types ---
 
@@ -140,7 +143,8 @@ impl Snapshot {
             serde_json::from_str(json).map_err(|e| CoreError::Snapshot(e.to_string()))?;
         if snapshot.format != FORMAT {
             return Err(CoreError::Snapshot(format!(
-                "unsupported format {} (expected {FORMAT})",
+                "unsupported format {} (expected {FORMAT}): update orgzr on both devices, \
+                 then export the file again",
                 snapshot.format
             )));
         }
@@ -821,6 +825,12 @@ fn check_shape(table: &str, columns: usize, row: &RowData) -> Result<()> {
     if row.values.len() != columns || row.clocks.len() != columns {
         return Err(CoreError::Snapshot(format!(
             "row {} of '{table}' has the wrong number of values",
+            row.id
+        )));
+    }
+    if row.clocks.iter().any(|c| !(0..=MAX_TS).contains(&c.ts)) {
+        return Err(CoreError::Snapshot(format!(
+            "row {} of '{table}' has a clock out of range",
             row.id
         )));
     }

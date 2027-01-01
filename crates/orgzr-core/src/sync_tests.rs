@@ -887,3 +887,18 @@ fn settings_are_kept_apart() {
     assert_eq!(a.setting("one").unwrap().as_deref(), Some("3"));
     assert_eq!(a.setting("two").unwrap().as_deref(), Some("2"));
 }
+
+#[test]
+fn a_file_of_another_format_says_what_to_do() {
+    let mut snapshot = Core::open_in_memory().unwrap().export(&[]).unwrap();
+    snapshot.format = FORMAT - 1;
+    let refused = Snapshot::from_json(&snapshot.to_json().unwrap()).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "invalid sync snapshot: unsupported format {} (expected {FORMAT}): update orgzr on \
+             both devices, then export the file again",
+            FORMAT - 1
+        )
+    );
+}
