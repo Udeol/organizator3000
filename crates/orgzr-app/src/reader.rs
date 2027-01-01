@@ -7,7 +7,8 @@ use rxing::BarcodeFormat;
 /// no readable code, or when `luma` is not a whole number of rows of `width` pixels. Never panics.
 pub fn read_code(width: u32, luma: &[u8]) -> Option<String> {
     let row = width as usize;
-    if row == 0 || luma.is_empty() || !luma.len().is_multiple_of(row) {
+    // No length but 0 is a multiple of 0: this also refuses a width of 0.
+    if luma.is_empty() || !luma.len().is_multiple_of(row) {
         return None;
     }
     let height = u32::try_from(luma.len() / row).ok()?;
@@ -53,7 +54,7 @@ mod tests {
     #[test]
     fn an_image_in_base64_is_read() {
         let (width, luma) = picture("orgzr1:abc");
-        let read = read_base64(width, &BASE64.encode(&luma));
+        let read = command::read_code(width, BASE64.encode(&luma));
         assert_eq!(read.as_deref(), Some("orgzr1:abc"));
     }
 
