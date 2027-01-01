@@ -2,9 +2,9 @@
 
 Untested so far: anything below. The automatic tests cover the rest, on one machine without internet.
 Tried on an Android emulator only: installing over an older version, the keyboard, the back button, refusing the
-camera, and pairing then syncing with the `orgzr` command running in the same emulator.
+camera, scanning the code of the `orgzr` command on the Mac through a simulated camera, and syncing both ways with it.
 
-Ids refer to `docs/specs/release-0.1.md`.
+Ids refer to `docs/specs/release-0.1.md` and `docs/specs/desktop-and-camera.md` (OT-9, OT-10).
 
 ## Install
 
@@ -40,6 +40,9 @@ The Mac app opens the same list as the `orgzr` command.
 | Leave the scan within a second | the camera turns off | OT-8 |
 | Back button: from a screen, then from the list | to the parent screen, then out of the app; it opens again normally | OT-8 |
 | Scan the real QR code at arm's length | read within a few seconds | OT-8 |
+| Go to the home screen during a scan, then back | the camera turns off, then on again | OT-10 |
+| Mac: the window at its smallest, then wide | the sidebar stays, nothing is cut | OT-9 |
+| Mac: Cmd+N, Cmd+S, Cmd+1, Cmd+2, Escape | add, sync, Courses, Appareils, back | OT-9 |
 
 Pairing two computers: on the first, Ajouter un appareil then Copier le lien; send it by a private channel;
 on the second, Rejoindre un appareil and paste it.
