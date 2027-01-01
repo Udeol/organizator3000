@@ -66,13 +66,20 @@ fn assert_read(len: usize, degrees: f64) {
     let text = invite_text(len);
     assert_eq!(text.len(), len);
     let read = read_code(SIDE as u32, &image(&text, degrees));
-    assert_eq!(read.as_deref(), Some(text.as_str()), "{len} characters at {degrees} degrees");
+    assert_eq!(
+        read.as_deref(),
+        Some(text.as_str()),
+        "{len} characters at {degrees} degrees"
+    );
 }
 
 /// A readable image: the control that makes a None of another input meaningful.
 fn readable() -> Vec<u8> {
     let luma = image("orgzr1:control", 0.0);
-    assert_eq!(read_code(SIDE as u32, &luma).as_deref(), Some("orgzr1:control"));
+    assert_eq!(
+        read_code(SIDE as u32, &luma).as_deref(),
+        Some("orgzr1:control")
+    );
     luma
 }
 
