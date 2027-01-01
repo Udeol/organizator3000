@@ -292,6 +292,31 @@ impl Core {
         Ok(())
     }
 
+    /// When a snapshot of this device was last merged here, in milliseconds. None if never.
+    pub fn received_at(&self, device_id: Id) -> Result<Option<i64>> {
+        sync::received_at(&self.conn, device_id)
+    }
+
+    /// A setting of this device, never synced nor exported.
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM _orgzr_meta WHERE key = ?1",
+                [setting_key(key)],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO _orgzr_meta (key, value) VALUES (?1, ?2)",
+            [setting_key(key).as_str(), value],
+        )?;
+        Ok(())
+    }
+
     pub fn trusted_peers(&self) -> Result<Vec<TrustedPeer>> {
         let mut stmt = self.conn.prepare(
             "SELECT device_id, name, public_key, paired_at FROM _orgzr_trusted
@@ -422,6 +447,11 @@ fn load_or_create_device_id(conn: &Connection) -> Result<Id> {
         |row| row.get(0),
     )?;
     value.parse().map_err(|_| CoreError::InvalidDeviceId(value))
+}
+
+/// Settings share a table with the identity of the device: they cannot take its keys.
+fn setting_key(key: &str) -> String {
+    format!("setting.{key}")
 }
 
 #[cfg(test)]

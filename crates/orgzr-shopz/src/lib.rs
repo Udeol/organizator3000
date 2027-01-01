@@ -163,6 +163,19 @@ impl<'a> Shopz<'a> {
             .ok_or_else(|| ShopzError::ItemNotFound(id.short()))
     }
 
+    /// The name of an item, removed or not.
+    pub fn name(&self, id: Id) -> Result<String> {
+        self.ctx
+            .conn()
+            .query_row(
+                "SELECT name FROM shopping_item WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| ShopzError::ItemNotFound(id.short()))
+    }
+
     /// Unchecked items first, then checked ones; each group in the order added.
     pub fn list(&self) -> Result<Vec<Item>> {
         let conn = self.ctx.conn();
