@@ -34,19 +34,10 @@ fn sync_with(
             &sa,
             &MergeOptions {
                 strategies: strategies.clone(),
-                acked_seq: Some(sb.seq),
             },
         )
         .unwrap();
-    let ra = a
-        .merge(
-            &sb,
-            &MergeOptions {
-                strategies,
-                acked_seq: Some(sa.seq),
-            },
-        )
-        .unwrap();
+    let ra = a.merge(&sb, &MergeOptions { strategies }).unwrap();
     (ra, rb)
 }
 
@@ -445,11 +436,10 @@ fn snapshot_round_trips_through_json() {
     let mut snapshot = a.export(&[]).unwrap();
     assert!(snapshot.marks.contains_key(&b.device_id()));
     snapshot.strategies = all(Strategy::Prefer(a.device_id()));
-    snapshot.ack = Some(3);
     let json = snapshot.to_json().unwrap();
     assert_eq!(Snapshot::from_json(&json).unwrap(), snapshot);
 
-    let wrong = json.replacen("\"format\":1", "\"format\":99", 1);
+    let wrong = json.replacen("\"format\":2", "\"format\":99", 1);
     assert!(matches!(
         Snapshot::from_json(&wrong),
         Err(CoreError::Snapshot(_))
@@ -462,7 +452,6 @@ fn own_snapshot_is_refused() {
     let snapshot = a.export(&[]).unwrap();
     let options = MergeOptions {
         strategies: all(Strategy::Merge),
-        acked_seq: None,
     };
     assert!(matches!(
         a.merge(&snapshot, &options),
@@ -640,11 +629,9 @@ fn lost_reply_does_not_make_devices_diverge() {
     rename(&mut a, id, "a");
     tick();
     rename(&mut b, id, "b");
-    // B imports A's file and writes a reply that A never imports.
-    let sb = b.export(&[]).unwrap();
+    // B imports A's file; A never receives anything from that import.
     let options = MergeOptions {
         strategies: all(Strategy::Merge),
-        acked_seq: Some(sb.seq),
     };
     b.merge(&sa, &options).unwrap();
 
@@ -660,7 +647,6 @@ fn one_way_import_does_not_break_prefer() {
     let sb = b.export(&[]).unwrap();
     let options = MergeOptions {
         strategies: all(Strategy::Merge),
-        acked_seq: None,
     };
     a.merge(&sb, &options).unwrap();
     tick();
@@ -668,7 +654,8 @@ fn one_way_import_does_not_break_prefer() {
 
     let prefer_b = all(Strategy::Prefer(b.device_id()));
     sync_with(&mut a, &mut b, prefer_b);
-    assert_eq!(titles(&mut a), ["b"]);
+    // A had received B's title before editing it: B did not change since, so no conflict.
+    assert_eq!(titles(&mut a), ["a"]);
     assert_converged(&a, &b);
 }
 
@@ -687,4 +674,231 @@ fn partial_sync_keeps_other_plugs_pending() {
     sync(&mut a, &mut b);
     assert_eq!(titles(&mut a), ["still needed"]);
     assert_converged(&a, &b);
+}
+
+// --- Reception only ---
+
+fn receive(to: &mut Core, from: &Core) -> MergeReport {
+    let snapshot = from.export(&[]).unwrap();
+    let options = MergeOptions {
+        strategies: all(Strategy::Merge),
+    };
+    to.merge(&snapshot, &options).unwrap()
+}
+
+/// The clock of one column of a task.
+fn task_clock(core: &Core, id: Id, column: &str) -> Clock {
+    let snapshot = core.export(&["taskz"]).unwrap();
+    let table = &snapshot.plugs[0].tables[0];
+    let index = table.columns.iter().position(|c| c == column).unwrap();
+    table.rows.iter().find(|r| r.id == id).unwrap().clocks[index]
+}
+
+#[test]
+fn a_row_kept_alive_is_written_again_after_the_deletion() {
+    let (mut b, mut a, id) = shared_task();
+    rename(&mut a, id, "edited");
+    tick();
+    b.taskz().remove(id).unwrap();
+    let deletion = task_clock(&b, id, "deleted");
+
+    let report = receive(&mut a, &b);
+
+    let kept = task_clock(&a, id, "deleted");
+    // The device of the write taken: B, which created the row.
+    assert_eq!((kept.ts, kept.device), (deletion.ts + 1, b.device_id()));
+    assert_eq!(kept.origin, None);
+    assert_eq!(total(&report).resurrected, 1);
+    // Nothing changed for A's user.
+    assert!(report.plugs.iter().all(|p| p.changes.is_empty()));
+    assert_eq!(
+        receive(&mut b, &a).plugs[2].changes[0].change,
+        Change::Added
+    );
+}
+
+#[test]
+fn the_merge_of_a_preferred_value_outdates_the_other_write() {
+    let (mut a, mut b, id) = shared_task();
+    rename(&mut a, id, "a");
+    tick();
+    rename(&mut b, id, "b");
+    let newer = task_clock(&b, id, "title");
+
+    let snapshot = b.export(&[]).unwrap();
+    let options = MergeOptions {
+        strategies: all(Strategy::Prefer(a.device_id())),
+    };
+    let report = a.merge(&snapshot, &options).unwrap();
+
+    // Written again here, but nothing was taken from the peer.
+    assert_eq!(total(&report).updated, 0);
+    let kept = task_clock(&a, id, "title");
+    assert_eq!((kept.ts, kept.device), (newer.ts + 1, a.device_id()));
+}
+
+#[test]
+fn settings_cannot_overwrite_the_device_identity() {
+    let mut a = Core::open_in_memory().unwrap();
+    a.set_setting("device_id", "spoilt").unwrap();
+    let stored: String = a
+        .conn
+        .query_row(
+            "SELECT value FROM _orgzr_meta WHERE key = 'device_id'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, a.device_id().to_string());
+}
+
+/// A device with a slow clock stamps its next edit one past what it received: the stamp a
+/// merge gives to a value it writes again.
+#[test]
+fn two_values_under_the_same_clock_end_the_same_everywhere() {
+    let (a, b, id) = shared_task();
+    let mut from_a = a.export(&[]).unwrap();
+    let mut from_b = a.export(&[]).unwrap();
+    from_b.device_id = b.device_id();
+    for (snapshot, title) in [(&mut from_a, "a"), (&mut from_b, "b")] {
+        let table = &mut snapshot.plugs[2].tables[0];
+        let index = table.columns.iter().position(|c| c == "title").unwrap();
+        let row = table.rows.iter_mut().find(|r| r.id == id).unwrap();
+        row.values[index] = SqlValue::Text(title.into());
+        row.clocks[index].ts += 1;
+    }
+    let mut c = Core::open_in_memory().unwrap();
+    let mut d = Core::open_in_memory().unwrap();
+    let options = MergeOptions {
+        strategies: all(Strategy::Merge),
+    };
+    for (core, order) in [(&mut c, [&from_a, &from_b]), (&mut d, [&from_b, &from_a])] {
+        for snapshot in order {
+            core.merge(snapshot, &options).unwrap();
+        }
+    }
+    assert_eq!(titles(&mut c), ["b"]);
+    assert_eq!(titles(&mut d), ["b"]);
+}
+
+#[test]
+fn a_mirrored_value_keeps_the_clock_of_the_reference() {
+    let (mut a, mut b, id) = shared_task();
+    rename(&mut a, id, "a");
+    let reference = task_clock(&a, id, "title");
+    tick();
+    rename(&mut b, id, "b");
+
+    let snapshot = a.export(&[]).unwrap();
+    let options = MergeOptions {
+        strategies: all(Strategy::Mirror(a.device_id())),
+    };
+    b.merge(&snapshot, &options).unwrap();
+
+    let copied = task_clock(&b, id, "title");
+    assert_eq!((copied.ts, copied.device), (reference.ts, reference.device));
+}
+
+#[test]
+fn a_value_received_from_a_peer_is_not_its_change_when_it_comes_back() {
+    let (mut a, mut b, id) = shared_task();
+    rename(&mut b, id, "first");
+    let taken = receive(&mut a, &b);
+    assert_eq!(total(&taken).updated, 1);
+    assert_eq!(total(&taken).conflicts, 0);
+    tick();
+    rename(&mut b, id, "second");
+
+    assert_eq!(total(&receive(&mut b, &a)).conflicts, 0);
+}
+
+#[test]
+fn a_mirror_takes_the_deletion_of_a_row_edited_here() {
+    let (mut a, mut b, id) = shared_task();
+    b.taskz().remove(id).unwrap();
+    tick();
+    rename(&mut a, id, "edited");
+    let snapshot = b.export(&[]).unwrap();
+    let options = MergeOptions {
+        strategies: all(Strategy::Mirror(b.device_id())),
+    };
+
+    let report = a.merge(&snapshot, &options).unwrap();
+
+    assert_eq!(titles(&mut a), Vec::<String>::new());
+    assert_eq!(total(&report).resurrected, 0);
+}
+
+#[test]
+fn a_mirror_does_not_remove_again_a_row_already_removed() {
+    let (a, mut b) = pair();
+    let id = b.taskz().add(NewTask::new("mine")).unwrap().id;
+    b.taskz().remove(id).unwrap();
+    let snapshot = a.export(&[]).unwrap();
+    let options = MergeOptions {
+        strategies: all(Strategy::Mirror(a.device_id())),
+    };
+
+    let report = b.merge(&snapshot, &options).unwrap();
+
+    assert_eq!(total(&report).removed, 0);
+    assert!(report.plugs.iter().all(|p| p.changes.is_empty()));
+}
+
+#[test]
+fn a_row_with_a_missing_value_is_refused() {
+    let (a, mut b, _) = shared_task();
+    for clocks_too in [false, true] {
+        let mut snapshot = a.export(&[]).unwrap();
+        let row = &mut snapshot.plugs[2].tables[0].rows[0];
+        if clocks_too {
+            row.clocks.pop();
+        } else {
+            row.values.pop();
+        }
+        let options = MergeOptions {
+            strategies: all(Strategy::Merge),
+        };
+        let refused = b.merge(&snapshot, &options);
+        assert!(matches!(refused, Err(CoreError::Snapshot(_))));
+    }
+}
+
+#[test]
+fn received_at_is_the_time_of_the_last_merge() {
+    let (mut a, b) = pair();
+    assert_eq!(a.received_at(b.device_id()).unwrap(), None);
+    let before = orgzr_kit::now_ms();
+
+    receive(&mut a, &b);
+
+    let at = a.received_at(b.device_id()).unwrap().unwrap();
+    assert!((before..=orgzr_kit::now_ms()).contains(&at), "{at}");
+}
+
+#[test]
+fn settings_are_kept_apart() {
+    let mut a = Core::open_in_memory().unwrap();
+    assert_eq!(a.setting("one").unwrap(), None);
+    a.set_setting("one", "1").unwrap();
+    a.set_setting("two", "2").unwrap();
+    a.set_setting("one", "3").unwrap();
+
+    assert_eq!(a.setting("one").unwrap().as_deref(), Some("3"));
+    assert_eq!(a.setting("two").unwrap().as_deref(), Some("2"));
+}
+
+#[test]
+fn a_file_of_another_format_says_what_to_do() {
+    let mut snapshot = Core::open_in_memory().unwrap().export(&[]).unwrap();
+    snapshot.format = FORMAT - 1;
+    let refused = Snapshot::from_json(&snapshot.to_json().unwrap()).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "invalid sync snapshot: unsupported format {} (expected {FORMAT}): update orgzr on \
+             both devices, then export the file again",
+            FORMAT - 1
+        )
+    );
 }

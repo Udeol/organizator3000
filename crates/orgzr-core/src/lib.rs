@@ -252,6 +252,11 @@ impl Core {
         &self.newer_schema
     }
 
+    /// The plugs of this database, as `export` and the merge strategies name them.
+    pub fn plug_ids(&self) -> impl Iterator<Item = &'static str> {
+        self.plugs.iter().map(|manifest| manifest.id)
+    }
+
     /// Snapshot of the shared tables of `plugs` (all plugs if empty), to send to a peer.
     pub fn export(&self, plugs: &[&str]) -> Result<Snapshot> {
         let manifests: Vec<&Manifest> = self.plugs.iter().collect();
@@ -288,6 +293,31 @@ impl Core {
         self.conn.execute(
             "INSERT OR REPLACE INTO _orgzr_meta (key, value) VALUES ('device_name', ?1)",
             [name],
+        )?;
+        Ok(())
+    }
+
+    /// When a snapshot of this device was last merged here, in milliseconds. None if never.
+    pub fn received_at(&self, device_id: Id) -> Result<Option<i64>> {
+        sync::received_at(&self.conn, device_id)
+    }
+
+    /// A setting of this device, never synced nor exported.
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM _orgzr_meta WHERE key = ?1",
+                [setting_key(key)],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO _orgzr_meta (key, value) VALUES (?1, ?2)",
+            [setting_key(key).as_str(), value],
         )?;
         Ok(())
     }
@@ -422,6 +452,11 @@ fn load_or_create_device_id(conn: &Connection) -> Result<Id> {
         |row| row.get(0),
     )?;
     value.parse().map_err(|_| CoreError::InvalidDeviceId(value))
+}
+
+/// Settings share a table with the identity of the device: they cannot take its keys.
+fn setting_key(key: &str) -> String {
+    format!("setting.{key}")
 }
 
 #[cfg(test)]

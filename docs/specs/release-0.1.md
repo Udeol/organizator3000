@@ -2,6 +2,8 @@
 
 Status: approved (user, 2026-12-31)
 
+Amended by `receive-sync.md` (0.1.2): sync only receives. It lists the criteria it replaces; where the two differ, it wins.
+
 ## Goal
 
 The shopping list, shared between a Mac and an Android phone, on any network. Pair once, by QR code or by link,

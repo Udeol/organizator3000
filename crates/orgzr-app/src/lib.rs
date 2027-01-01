@@ -10,7 +10,7 @@ use orgzr_net::{Options, Reach};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindowBuilder};
 
 pub use backend::{
-    AppEvent, Backend, DeviceView, ImportView, InviteView, ItemView, PeerView, SyncView,
+    AppEvent, Backend, DeviceView, ImportView, InviteView, ItemView, PeerView, Settings, SyncView,
 };
 pub use error::{AppError, error_code};
 pub use reader::read_code;
@@ -99,8 +99,18 @@ async fn join(state: State<'_, AppState>, text: String) -> CmdResult<PeerView> {
 }
 
 #[tauri::command]
-async fn sync_now(state: State<'_, AppState>) -> CmdResult<Vec<SyncView>> {
-    state.backend()?.sync_now().await
+async fn sync_now(state: State<'_, AppState>, id: Option<String>) -> CmdResult<Vec<SyncView>> {
+    state.backend()?.sync_now(id.as_deref()).await
+}
+
+#[tauri::command(async)]
+fn settings(state: State<AppState>) -> CmdResult<Settings> {
+    state.backend()?.settings()
+}
+
+#[tauri::command(async)]
+fn set_settings(state: State<AppState>, settings: Settings) -> CmdResult<Settings> {
+    state.backend()?.set_settings(settings)
 }
 
 /// Desktop shares the CLI's database; mobile apps use their sandboxed data directory.
@@ -130,6 +140,7 @@ fn emit(app: &AppHandle, event: AppEvent) {
     let sent = match event {
         AppEvent::Paired { name } => app.emit("paired", serde_json::json!({ "name": name })),
         AppEvent::DataChanged => app.emit("data_changed", ()),
+        AppEvent::PeerChanged { id } => app.emit("peer_changed", serde_json::json!({ "id": id })),
     };
     if let Err(e) = sent {
         eprintln!("orgzr: {e}");
@@ -179,6 +190,8 @@ pub fn run() {
             invite_cancel,
             join,
             sync_now,
+            settings,
+            set_settings,
             reader::command::read_code,
         ])
         .run(tauri::generate_context!())

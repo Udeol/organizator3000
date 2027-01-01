@@ -57,16 +57,16 @@ orgzr --db a.db sync import b.json                          # device A
 Strategies: `merge` (default), `prefer-me`, `prefer-them`, `mirror-me`, `mirror-them`;
 per plug with `-s shopz=mirror-them`.
 
-Sync over the network (both devices need internet access). Pair once with an invite, then sync
-with no input:
+Sync over the network (both devices need internet access). Pair once with an invite, then receive
+the other device's changes with no input:
 
 ```bash
 orgzr name set "Kitchen laptop"       # this device's name (defaults to the hostname)
 orgzr peer invite                     # device A: prints an invite and waits for one pairing (--ttl <s>)
 orgzr peer join <invite>              # device B: pairs with A (the invite works once, 5 minutes)
 orgzr peer list                       # trusted devices; `peer remove <name or id end>` to forget one
-orgzr sync serve                      # device A: serves one sync, then exits
-orgzr sync with "Kitchen laptop"      # device B: sync (-p plugs, -s strategy as for `sync import`)
+orgzr sync serve                      # device A: gives its data to one device, then exits
+orgzr sync with "Kitchen laptop"      # device B: receives from A (-p plugs, -s strategy)
 ```
 
 The transport is [iroh](https://github.com/n0-computer/iroh): each device is known by its public
@@ -75,13 +75,15 @@ see IP addresses, times and sizes, not the content). Anyone holding a fresh invi
 it only to the device to add. `--loopback` stays on one machine, for trials: `sync serve
 --loopback` prints its address, to give to `sync with <peer> --loopback <ip:port>`.
 
-The key of each device is `<db>.key` next to the database. Strategies chosen by the calling device
-apply on the serving device too, `mirror-*` included: pair only devices you trust.
+The key of each device is `<db>.key` next to the database. A session changes the receiving device
+only: run `sync with` on each side to bring both up to date. `-s` takes the same strategies as
+`sync import`, except `mirror-me`. Pair only devices you trust: each can read all your data.
 
 ### App
 
-Tauri 2, in `crates/orgzr-app`: the shopping list and pairing (by QR code or link), then one button
-to sync. In French if the system language is French, else in English. It syncs only while it is open.
+Tauri 2, in `crates/orgzr-app`: the shopping list and pairing (by QR code or link), then receiving the
+changes of the other devices. In French if the system language is French, else in English. It syncs only
+while it is open.
 Needs `cargo install tauri-cli --locked`; Android also needs `JAVA_HOME`, `ANDROID_HOME` and
 `NDK_HOME` (see the local `.envrc`).
 
@@ -98,5 +100,7 @@ node --test tests/*.mjs                # screen logic (ui/logic.js)
 launch is refused until it is allowed in System Settings, Privacy & Security.
 To try a release on real devices: `docs/test-release-0.1.md`.
 
-Type `milk:2` to add an item with a quantity; tap an item to check it. The dot at the top syncs:
-hollow until every paired device is reached, full once up to date.
+Type `milk:2` to add an item with a quantity; tap an item to check it. The dot receives the changes of
+the other devices, deletions included, and changes nothing on them: hollow while there may be something to
+receive, full once everything was received. The app names what each device changed. Settings (behind
+Devices on a phone) turn on automatic receiving and, on a computer, show the names in the icon sidebar.

@@ -8,14 +8,14 @@ use std::time::Duration;
 use data_encoding::HEXLOWER_PERMISSIVE;
 use iroh::endpoint::{Connection, Incoming, IncomingAddr, RecvStream, SendStream};
 use orgzr_core::kit::{Id, now_ms};
-use orgzr_core::{Core, MergeOptions, Snapshot, valid_device_name};
+use orgzr_core::{Core, Snapshot, TrustedPeer, valid_device_name};
 use subtle::ConstantTimeEq;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
-use crate::node::{Shared, check_format, lock, merge, sent_name};
-use crate::wire::{self, Answer, PEER_LIMIT, Reason, Request, STRANGER_LIMIT};
-use crate::{Event, NetError, Node, SessionReport};
+use crate::node::{Shared, blocking, lock, sent_name};
+use crate::wire::{self, Answer, Reason, Request, SMALL_LIMIT};
+use crate::{Event, NetError, Node};
 
 /// Who is calling, as proven by the connection.
 #[derive(Clone, Copy)]
@@ -141,24 +141,16 @@ async fn open(incoming: Incoming, deadline: Instant) -> Result<Session, NetError
     })
 }
 
-/// A stranger's whole message must be there by `deadline`; a trusted peer's only has to have
-/// started, then to keep coming.
+/// Every request is small, and the whole of it must be there by `deadline`.
 async fn read_request(
     shared: &Shared,
     session: &mut Session,
     deadline: Instant,
 ) -> Result<Request, NetError> {
     session.trusted = is_trusted(shared, session.caller.key).await?;
-    let options = &shared.options;
-    let (hello, idle) = (options.hello_timeout, options.idle_timeout);
-    let recv = &mut session.recv;
-    let length = by(deadline, wire::receive_length(recv, hello)).await??;
-    if session.trusted {
-        wire::receive_body(recv, length, PEER_LIMIT, idle).await
-    } else {
-        let body = wire::receive_body(recv, length, STRANGER_LIMIT, hello);
-        by(deadline, body).await?
-    }
+    let silence = shared.options.hello_timeout;
+    let request = wire::receive(&mut session.recv, SMALL_LIMIT, silence);
+    by(deadline, request).await?
 }
 
 async fn by<T: IntoFuture>(deadline: Instant, step: T) -> Result<T::Output, NetError> {
@@ -197,13 +189,19 @@ async fn handle(
             device_id,
             name,
         } => pair(shared, caller, &secret, device_id, &name).await,
-        Request::Sync {
-            device_id,
-            snapshot,
-        } => {
-            shared
-                .with_core(move |core| sync(core, caller.key, device_id, &snapshot))
-                .await
+        Request::Receive { device_id, plugs } => {
+            let (snapshot, peer) = shared
+                .with_core(move |core| give(core, caller.key, device_id, &plugs))
+                .await?;
+            // Compressed once the database is free again: the app waits for it meanwhile.
+            let frame = blocking(move || wire::pack(&Answer::Snapshot { snapshot })).await?;
+            Ok((frame, Event::Sent(peer)))
+        }
+        Request::Changed { device_id } => {
+            let peer = shared
+                .with_core(move |core| accepted(core, caller.key, device_id))
+                .await?;
+            Ok((wire::pack(&Answer::Noted)?, Event::Changed(peer)))
         }
     }
 }
@@ -259,32 +257,22 @@ fn consume_invite(
     Ok(name.to_owned())
 }
 
-/// Exports and merges under one lock, so that no local edit falls between the two.
-fn sync(
+/// The trusted device that proves this key and says this id.
+fn accepted(core: &Core, key: [u8; 32], device_id: Id) -> Result<TrustedPeer, NetError> {
+    core.trusted_peers()?
+        .into_iter()
+        .find(|p| p.public_key == key && p.device_id == device_id)
+        .ok_or(NetError::UntrustedPeer)
+}
+
+/// Our snapshot of the asked plugs, all of them if none is named, and who asked. Writes nothing.
+fn give(
     core: &mut Core,
     key: [u8; 32],
     device_id: Id,
-    theirs: &Snapshot,
-) -> Result<(Vec<u8>, Event), NetError> {
-    let peer = core
-        .trusted_peers()?
-        .into_iter()
-        .find(|p| p.public_key == key && p.device_id == device_id)
-        .ok_or(NetError::UntrustedPeer)?;
-    if theirs.device_id != peer.device_id {
-        return Err(NetError::Protocol("snapshot from another device".into()));
-    }
-    check_format(theirs)?;
-    let plugs: Vec<&str> = theirs.plugs.iter().map(|p| p.id.as_str()).collect();
-    let mut ours = core.export(&plugs)?;
-    ours.ack = Some(theirs.seq);
-    ours.strategies = theirs.strategies.clone();
-    let options = MergeOptions {
-        strategies: theirs.strategies.clone(),
-        acked_seq: Some(ours.seq),
-    };
-    // Packed under the lock and before the merge: an answer too large leaves the database as is.
-    let frame = wire::pack(&Answer::Synced { snapshot: ours })?;
-    let merge = merge(core, theirs, options)?;
-    Ok((frame, Event::Synced(SessionReport { peer, merge })))
+    plugs: &[String],
+) -> Result<(Snapshot, TrustedPeer), NetError> {
+    let peer = accepted(core, key, device_id)?;
+    let asked: Vec<&str> = plugs.iter().map(String::as_str).collect();
+    Ok((core.export(&asked)?, peer))
 }

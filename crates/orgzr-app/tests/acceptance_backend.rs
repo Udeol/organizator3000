@@ -1,11 +1,12 @@
-//! Acceptance tests of the app commands (docs/specs/release-0.1.md, IF-6): `Backend` without
+//! spec: docs/specs/receive-sync.md
+//! Acceptance tests of the app commands (docs/specs/release-0.1.md IF-6, receive-sync.md IF-15): `Backend` without
 //! Tauri, on loopback. Answers are read as the JSON the UI receives.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use orgzr_app_lib::{AppError, AppEvent, Backend, error_code};
+use orgzr_app_lib::{AppError, AppEvent, Backend, Settings, error_code};
 use orgzr_core::kit::Id;
 use orgzr_core::shopz::NewItem;
 use orgzr_core::{Core, CoreError, TrustedPeer};
@@ -36,6 +37,7 @@ async fn within<F: Future>(future: F) -> F::Output {
 enum Seen {
     Paired(String),
     DataChanged,
+    PeerChanged(String),
 }
 
 /// One app: its database in a temporary directory, its backend and the events it sent.
@@ -62,6 +64,7 @@ async fn start_on(db: &Path, name: &str, options: Options) -> (Backend, Unbounde
             let _ = tx.send(match event {
                 AppEvent::Paired { name } => Seen::Paired(name),
                 AppEvent::DataChanged => Seen::DataChanged,
+                AppEvent::PeerChanged { id } => Seen::PeerChanged(id),
             });
         },
     ))
@@ -97,6 +100,39 @@ impl App {
         while self.event().await != wanted {}
     }
 
+    /// Forgets the events received so far.
+    fn forget_events(&mut self) {
+        while self.events.try_recv().is_ok() {}
+    }
+
+    /// The ids of every `PeerChanged` received during `window`.
+    async fn peer_changes_during(&mut self, window: Duration) -> Vec<String> {
+        let end = tokio::time::Instant::now() + window;
+        let mut ids = Vec::new();
+        while let Ok(Some(event)) = tokio::time::timeout_at(end, self.events.recv()).await {
+            if let Seen::PeerChanged(id) = event {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// The id of the paired device called `name`.
+    fn peer_id(&self, name: &str) -> String {
+        self.peers()
+            .iter()
+            .find(|p| p["name"] == name)
+            .unwrap_or_else(|| panic!("no paired device {name}"))["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// `sync_now`: the views of the devices received.
+    async fn receive(&self, id: Option<&str>) -> Vec<Value> {
+        list(ok(within(self.backend.sync_now(id)).await))
+    }
+
     fn peers(&self) -> Vec<Value> {
         list(ok(self.backend.peers()))
     }
@@ -126,9 +162,9 @@ impl App {
             .to_string()
     }
 
-    /// The `[name, status]` pairs of one sync.
+    /// The `[name, status]` pairs of one reception from every device.
     async fn sync(&self) -> Vec<(String, String)> {
-        statuses(ok(within(self.backend.sync_now()).await))
+        statuses(ok(within(self.backend.sync_now(None)).await))
     }
 }
 
@@ -223,7 +259,7 @@ async fn ac_27_one_unreachable_device_does_not_stop_the_others() {
         [status("Phone", "unreachable"), status("Bob", "ok")]
     );
     assert_eq!(a.items(), ["bread", "eggs"]);
-    assert_eq!(b.items(), ["bread", "eggs"]);
+    assert_eq!(b.items(), ["eggs"]);
     a.wait_for(Seen::DataChanged).await;
 }
 
@@ -260,7 +296,7 @@ async fn ac_28_an_item_can_be_added_and_checked_while_a_sync_runs() {
     holding.recv_timeout(LIMIT).unwrap();
 
     let backend = a.backend.clone();
-    let syncing = tokio::spawn(async move { statuses(ok(backend.sync_now().await)) });
+    let syncing = tokio::spawn(async move { statuses(ok(backend.sync_now(None).await)) });
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!syncing.is_finished(), "the sync should still be running");
 
@@ -284,22 +320,6 @@ async fn ac_28_an_item_can_be_added_and_checked_while_a_sync_runs() {
     holder.join().unwrap();
     assert_eq!(within(syncing).await.unwrap(), [status("Slow", "ok")]);
     assert_eq!(a.items(), ["eggs", "milk"]);
-}
-
-// --- AC-29 ---
-
-#[tokio::test(flavor = "multi_thread")]
-async fn ac_29_a_sync_from_the_other_device_announces_the_new_data() {
-    let mut a = app("Alice").await;
-    let b = app("Bob").await;
-    pair(&mut a, &b).await;
-    b.add("eggs");
-    assert!(a.items().is_empty());
-
-    assert_eq!(b.sync().await, [status("Alice", "ok")]);
-
-    a.wait_for(Seen::DataChanged).await;
-    assert_eq!(a.items(), ["eggs"]);
 }
 
 // --- AC-30 ---
@@ -383,9 +403,10 @@ async fn ac_32_a_removed_device_is_gone_and_its_next_sync_is_refused() {
 
     assert!(left.is_empty());
     assert!(a.peers().is_empty());
+    a.add("bread");
     b.add("eggs");
     assert_eq!(b.sync().await, [status("Alice", "untrusted_peer")]);
-    assert!(a.items().is_empty());
+    assert_eq!(b.items(), ["eggs"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -436,7 +457,7 @@ async fn ac_34_an_unreadable_key_file_turns_sync_off_and_nothing_else() {
     assert!(a.peers().is_empty());
     assert_eq!(code(within(a.backend.invite_start()).await), "key_file");
     assert_eq!(code(within(a.backend.join("orgzr1:")).await), "key_file");
-    assert_eq!(code(within(a.backend.sync_now()).await), "key_file");
+    assert_eq!(code(within(a.backend.sync_now(None)).await), "key_file");
 }
 
 // --- AC-35 ---
@@ -570,9 +591,9 @@ async fn ac_39_a_pasted_link_pairs_both_devices() {
     assert_eq!(a.peer_names(), ["Bob"]);
     assert_eq!(b.peer_names(), ["Alice"]);
     assert_eq!(b.peers()[0]["id"], joined["id"]);
-    b.add("eggs");
+    a.add("eggs");
     assert_eq!(b.sync().await, [status("Alice", "ok")]);
-    assert_eq!(a.items(), ["eggs"]);
+    assert_eq!(b.items(), ["eggs"]);
 }
 
 // --- AC-47 ---
@@ -664,4 +685,339 @@ async fn test_ac48_an_unknown_source_with_a_valid_ref_is_listed_and_removable() 
     let damage = format!("source = 'recipe', source_ref = '{}'", Id::new());
     let a = synced_with_a_peer_holding(&damage).await;
     assert_opens_and_removes_the_odd_item(&a);
+}
+
+// --- receive-sync AC-87 ---
+
+/// The id of the item called `name` on `app`.
+fn item_id(app: &App, name: &str) -> String {
+    let items = list(ok(app.backend.shop_list()));
+    let item = items.iter().find(|i| i["name"] == name).expect("the item");
+    item["id"].as_str().unwrap().to_string()
+}
+
+/// The changes of a view as `(id, name, change)`, by name.
+fn changes(view: &Value) -> Vec<(String, String, String)> {
+    let mut changes: Vec<(String, String, String)> = list(view["changes"].clone())
+        .iter()
+        .map(|c| {
+            let text = |field: &str| c[field].as_str().expect("a text field").to_string();
+            (text("id"), text("name"), text("change"))
+        })
+        .collect();
+    changes.sort_by(|x, y| x.1.cmp(&y.1));
+    changes
+}
+
+fn change(id: &str, name: &str, change: &str) -> (String, String, String) {
+    (id.to_string(), name.to_string(), change.to_string())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac87_a_reception_names_what_changed_and_leaves_the_other_as_it_was() {
+    let mut a = app("Alice").await;
+    // Bob also holds a task: only shopping items are named.
+    let mut b = app_seeded("Bob", opts(), |core, _| {
+        core.taskz()
+            .add(orgzr_core::taskz::NewTask::new("water plants"))
+            .unwrap();
+    })
+    .await;
+    pair(&mut b, &a).await;
+    b.add("bread");
+    b.add("milk");
+    let bob = a.peer_id("Bob");
+    assert_eq!(
+        a.receive(None).await[0]["changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let (bread, milk) = (item_id(&b, "bread"), item_id(&b, "milk"));
+
+    b.add("eggs");
+    let eggs = item_id(&b, "eggs");
+    ok(b.backend.shop_set_checked(&milk, true));
+    ok(b.backend.shop_remove(&bread));
+    let before_b = ok(b.backend.shop_list());
+    a.forget_events();
+
+    let before = now_ms();
+    let views = a.receive(None).await;
+    let after = now_ms();
+
+    assert_eq!(views.len(), 1);
+    let view = &views[0];
+    assert_eq!(view["id"], bob.as_str());
+    assert_eq!(view["name"], "Bob");
+    assert_eq!(view["status"], "ok");
+    let received_at = view["received_at"].as_i64().expect("received_at");
+    assert!((before..=after).contains(&received_at), "{received_at}");
+    assert_eq!(a.peers()[0]["received_at"], received_at);
+    assert_eq!(
+        changes(view),
+        [
+            change(&bread, "bread", "removed"),
+            change(&eggs, "eggs", "added"),
+            change(&milk, "milk", "updated"),
+        ]
+    );
+    assert_eq!(ok(b.backend.shop_list()), before_b);
+    a.wait_for(Seen::DataChanged).await;
+
+    // Nothing new: no change.
+    assert_eq!(a.receive(None).await[0]["changes"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac87_a_device_that_fails_has_no_change_and_was_never_received() {
+    let a = app_seeded("Alice", opts(), |core, _| {
+        core.trust_peer(&TrustedPeer {
+            device_id: Id::new(),
+            name: "Phone".to_string(),
+            public_key: Identity::generate().public_key(),
+            paired_at: 1,
+        })
+        .unwrap();
+    })
+    .await;
+    assert_eq!(a.peers()[0]["received_at"], Value::Null);
+
+    let views = a.receive(None).await;
+
+    assert_eq!(views[0]["status"], "unreachable");
+    assert_eq!(views[0]["received_at"], Value::Null);
+    assert_eq!(views[0]["changes"], json!([]));
+}
+
+// --- AC-88 ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac88_an_edit_is_announced_once_for_a_burst() {
+    let mut a = app("Alice").await;
+    let b = app("Bob").await;
+    pair(&mut a, &b).await;
+    let bob = a.peer_id("Bob");
+    a.forget_events();
+    // Listing is not an edit.
+    ok(b.backend.shop_list());
+    assert!(
+        a.peer_changes_during(Duration::from_secs(2))
+            .await
+            .is_empty()
+    );
+
+    b.add("eggs");
+    within(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            a.wait_for(Seen::PeerChanged(bob.clone())),
+        )
+        .await
+        .expect("no announcement within 5 s");
+    })
+    .await;
+    assert!(a.items().is_empty());
+
+    a.forget_events();
+    for n in 0..10 {
+        b.add(&format!("item {n}"));
+    }
+    let announced = a.peer_changes_during(Duration::from_secs(5)).await;
+
+    assert!((1..4).contains(&announced.len()), "{announced:?}");
+    assert!(announced.iter().all(|id| *id == bob), "{announced:?}");
+    assert!(a.items().is_empty());
+}
+
+// --- AC-89 ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac89_a_reception_that_changed_something_is_announced_to_the_others() {
+    let a = app("Alice").await;
+    let mut b = app("Bob").await;
+    let mut c = app("Carol").await;
+    pair(&mut b, &a).await;
+    pair(&mut b, &c).await;
+    let (alice, bob) = (b.peer_id("Alice"), c.peer_id("Bob"));
+    a.add("eggs");
+    assert!(
+        c.peer_changes_during(Duration::from_secs(2))
+            .await
+            .is_empty(),
+        "control: nothing to announce yet"
+    );
+
+    assert_eq!(b.receive(Some(&alice)).await[0]["status"], "ok");
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        c.wait_for(Seen::PeerChanged(bob.clone())),
+    )
+    .await
+    .expect("Carol is not told");
+
+    c.forget_events();
+    let start = tokio::time::Instant::now();
+    assert_eq!(b.receive(Some(&alice)).await[0]["status"], "ok");
+    let left = Duration::from_secs(3).saturating_sub(start.elapsed());
+
+    assert!(c.peer_changes_during(left).await.is_empty());
+}
+
+// --- AC-109 ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac109_a_reception_is_not_announced_to_the_device_it_came_from() {
+    let mut a = app("Alice").await;
+    let mut b = app("Bob").await;
+    let mut c = app("Carol").await;
+    pair(&mut b, &a).await;
+    pair(&mut b, &c).await;
+    let (alice, bob) = (b.peer_id("Alice"), c.peer_id("Bob"));
+    a.add("eggs");
+    // Alice's own edit is announced to Bob: past this, Bob has nothing of his own to say.
+    b.wait_for(Seen::PeerChanged(alice.clone())).await;
+    assert!(
+        c.peer_changes_during(Duration::from_secs(2))
+            .await
+            .is_empty(),
+        "control: nothing to announce yet"
+    );
+    a.forget_events();
+
+    let start = tokio::time::Instant::now();
+    assert_eq!(b.receive(Some(&alice)).await[0]["status"], "ok");
+    assert_eq!(b.items(), ["eggs"], "control: the reception changed Bob");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        c.wait_for(Seen::PeerChanged(bob.clone())),
+    )
+    .await
+    .expect("Carol is not told");
+    let left = Duration::from_secs(3).saturating_sub(start.elapsed());
+
+    let told = a.peer_changes_during(left).await;
+    assert!(
+        told.is_empty(),
+        "Alice is told of her own changes: {told:?}"
+    );
+}
+
+// --- AC-90 ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac90_pairing_receives_nothing() {
+    let mut a = app("Alice").await;
+    let b = app("Bob").await;
+    a.add("milk");
+    b.add("eggs");
+
+    let joined = pair(&mut a, &b).await;
+
+    assert_eq!(joined["received_at"], Value::Null);
+    assert_eq!(a.peers()[0]["received_at"], Value::Null);
+    assert_eq!(b.peers()[0]["received_at"], Value::Null);
+    assert_eq!(a.items(), ["milk"]);
+    assert_eq!(b.items(), ["eggs"]);
+}
+
+// --- AC-91 ---
+
+const BOTH_OFF: Settings = Settings {
+    auto_sync: false,
+    sidebar_labels: false,
+};
+
+const BOTH_ON: Settings = Settings {
+    auto_sync: true,
+    sidebar_labels: true,
+};
+
+/// Starts again on `db` once the previous backend has let go of it.
+async fn restart_on(db: &Path) -> Backend {
+    within(async {
+        loop {
+            match Backend::start(db, "Alice", Reach::Loopback, opts(), |_| {}).await {
+                Ok(backend) => return backend,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac91_settings_are_off_at_first_and_kept() {
+    let (_dir, db) = new_db();
+    let (backend, _events) = start_on(&db, "Alice", opts()).await;
+    assert_eq!(
+        ok(backend.settings()),
+        json!({ "auto_sync": false, "sidebar_labels": false })
+    );
+
+    assert_eq!(
+        ok(backend.set_settings(BOTH_ON)),
+        json!({ "auto_sync": true, "sidebar_labels": true })
+    );
+    drop(backend);
+    let backend = restart_on(&db).await;
+
+    assert_eq!(
+        ok(backend.settings()),
+        json!({ "auto_sync": true, "sidebar_labels": true })
+    );
+    let one = Settings {
+        auto_sync: false,
+        ..BOTH_ON
+    };
+    ok(backend.set_settings(one));
+    assert_eq!(
+        serde_json::from_value::<Settings>(ok(backend.settings())).unwrap(),
+        one
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac91_settings_work_with_an_unreadable_key_file() {
+    let a = app_seeded("Alice", opts(), |_, db| {
+        std::fs::write(key_path(db), b"short").unwrap();
+    })
+    .await;
+    assert_eq!(ok(a.backend.settings()), ok::<Settings>(Ok(BOTH_OFF)));
+
+    ok(a.backend.set_settings(BOTH_ON));
+
+    assert_eq!(ok(a.backend.settings()), ok::<Settings>(Ok(BOTH_ON)));
+}
+
+// --- AC-92 ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac92_sync_now_with_an_id_receives_from_that_device_only() {
+    let mut a = app("Alice").await;
+    let b = app("Bob").await;
+    let c = app("Carol").await;
+    pair(&mut a, &b).await;
+    pair(&mut a, &c).await;
+    b.add("eggs");
+    c.add("milk");
+    let bob = a.peer_id("Bob");
+
+    let views = a.receive(Some(&bob)).await;
+
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0]["id"], bob.as_str());
+    assert_eq!(views[0]["status"], "ok");
+    assert_eq!(a.items(), ["eggs"]);
+    let carol = a
+        .peers()
+        .into_iter()
+        .find(|p| p["name"] == "Carol")
+        .unwrap();
+    assert_eq!(carol["received_at"], Value::Null);
+
+    assert!(a.receive(Some(&Id::new().to_string())).await.is_empty());
+    assert_eq!(a.items(), ["eggs"]);
 }

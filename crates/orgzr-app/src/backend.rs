@@ -3,23 +3,37 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use orgzr_core::kit::Id;
 use orgzr_core::shopz::{Item, NewItem, ShopzError, Source};
+use orgzr_core::sync::Change;
 use orgzr_core::{Core, CoreError, MergeReport, Strategy, TrustedPeer, valid_device_name};
 use orgzr_net::{Event, Identity, Invite, Node, Options, Reach, SharedCore, key_path};
 use qrcode::render::svg;
 use qrcode::{EcLevel, QrCode};
-use serde::Serialize;
-use tokio::task::JoinHandle;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::AppError;
 
 /// What happens without the UI asking.
 pub enum AppEvent {
-    Paired { name: String },
+    Paired {
+        name: String,
+    },
     DataChanged,
+    /// This paired device says that it has something new.
+    PeerChanged {
+        id: String,
+    },
 }
+
+/// How long after an edit the other devices are told: edits made meanwhile go with it.
+const QUIET: Duration = Duration::from_secs(1);
+/// The table whose changes the screen names.
+const ITEMS: &str = "shopping_item";
 
 type OnEvent = Arc<dyn Fn(AppEvent) + Send + Sync>;
 
@@ -57,16 +71,8 @@ pub struct PeerView {
     id: String,
     name: String,
     paired_at: i64,
-}
-
-impl From<TrustedPeer> for PeerView {
-    fn from(peer: TrustedPeer) -> Self {
-        Self {
-            id: peer.device_id.to_string(),
-            name: peer.name,
-            paired_at: peer.paired_at,
-        }
-    }
+    /// When this device last received from that one.
+    received_at: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -89,17 +95,39 @@ pub struct SyncView {
     name: String,
     /// `ok`, `version_skipped` or an error code.
     status: &'static str,
+    received_at: Option<i64>,
+    /// The shopping items the reception changed.
+    changes: Vec<ChangeView>,
 }
 
-/// This device on the network and the task that answers the others.
+#[derive(Serialize)]
+struct ChangeView {
+    id: String,
+    name: String,
+    change: &'static str,
+}
+
+/// What this device does by itself and shows, both off at first.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct Settings {
+    pub auto_sync: bool,
+    pub sidebar_labels: bool,
+}
+
+/// This device on the network, the task that answers the others and the one that tells them.
 struct Network {
     node: Arc<Node>,
     serving: JoinHandle<()>,
+    /// Sent to when there is something new to announce: the device it was received from, or
+    /// `None` for an edit made here.
+    news: mpsc::UnboundedSender<Option<Id>>,
+    announcing: JoinHandle<()>,
 }
 
 impl Drop for Network {
     fn drop(&mut self) {
         self.serving.abort();
+        self.announcing.abort();
     }
 }
 
@@ -145,6 +173,7 @@ impl Backend {
         core.shopz()
             .add(NewItem::new(name, quantity))
             .map_err(CoreError::from)?;
+        self.announce(None);
         items(&mut core)
     }
 
@@ -152,6 +181,7 @@ impl Backend {
         let id = parse_id(id)?;
         let mut core = self.core();
         core.shopz().set_checked(id, checked).map_err(item_error)?;
+        self.announce(None);
         items(&mut core)
     }
 
@@ -159,12 +189,14 @@ impl Backend {
         let id = parse_id(id)?;
         let mut core = self.core();
         core.shopz().remove(id).map_err(item_error)?;
+        self.announce(None);
         items(&mut core)
     }
 
     pub fn shop_clear_checked(&self) -> Result<Vec<ItemView>, AppError> {
         let mut core = self.core();
         core.shopz().clear_checked().map_err(CoreError::from)?;
+        self.announce(None);
         items(&mut core)
     }
 
@@ -177,6 +209,7 @@ impl Backend {
             .map_err(CoreError::from)?
             .ok_or(AppError::new("no_plan"))?;
         let report = core.plan_to_shopping(plan.id)?;
+        self.announce(None);
         Ok(ImportView {
             added: report.added.len(),
             skipped: report.skipped,
@@ -186,7 +219,11 @@ impl Backend {
 
     /// Oldest pairing first.
     pub fn peers(&self) -> Result<Vec<PeerView>, AppError> {
-        Ok(trusted(&self.core())?.into_iter().map(Into::into).collect())
+        let core = self.core();
+        trusted(&core)?
+            .into_iter()
+            .map(|p| peer_view(&core, p))
+            .collect()
     }
 
     pub fn peer_remove(&self, id: &str) -> Result<Vec<PeerView>, AppError> {
@@ -233,33 +270,89 @@ impl Backend {
     pub async fn join(&self, text: &str) -> Result<PeerView, AppError> {
         let node = self.node()?;
         let invite: Invite = text.trim().parse()?;
-        Ok(node.join(&invite).await?.into())
+        let peer = node.join(&invite).await?;
+        peer_view(&self.core(), peer)
     }
 
-    /// Syncs with every paired device, one after the other.
-    pub async fn sync_now(&self) -> Result<Vec<SyncView>, AppError> {
+    /// Receives from the device `id`, or from every paired one in turn when there is none.
+    pub async fn sync_now(&self, id: Option<&str>) -> Result<Vec<SyncView>, AppError> {
         let node = self.node()?;
-        let peers = trusted(&self.core())?;
-        let strategies = merge_everything(&self.core())?;
+        let mut peers = trusted(&self.core())?;
+        peers.retain(|p| id.is_none_or(|id| p.device_id.to_string() == id));
+        let strategies = merge_everything(&self.core());
         let mut views = Vec::new();
         for peer in peers {
-            let synced = node
-                .sync_with(peer.device_id, None, &[], strategies.clone())
+            let received = node
+                .receive_from(peer.device_id, None, &[], strategies.clone())
                 .await;
-            let status = match synced {
-                Ok(report) => {
-                    (self.on_event)(AppEvent::DataChanged);
-                    status_of(&report.merge)
-                }
-                Err(e) => AppError::from(e).code(),
+            let (status, changes) = match received {
+                Ok(report) => (
+                    status_of(&report.merge),
+                    self.received(peer.device_id, &report.merge)?,
+                ),
+                Err(e) => (AppError::from(e).code(), Vec::new()),
             };
             views.push(SyncView {
                 id: peer.device_id.to_string(),
                 name: peer.name,
                 status,
+                received_at: self.core().received_at(peer.device_id)?,
+                changes,
             });
         }
         Ok(views)
+    }
+
+    /// Tells the screen, and the other devices if anything changed; names the changed items.
+    fn received(&self, source: Id, merge: &MergeReport) -> Result<Vec<ChangeView>, AppError> {
+        (self.on_event)(AppEvent::DataChanged);
+        if merge.plugs.iter().any(|p| !p.changes.is_empty()) {
+            self.announce(Some(source));
+        }
+        let mut core = self.core();
+        merge
+            .plugs
+            .iter()
+            .flat_map(|p| &p.changes)
+            .filter(|c| c.table == ITEMS)
+            .map(|c| {
+                Ok(ChangeView {
+                    id: c.id.to_string(),
+                    name: core.shopz().name(c.id).map_err(CoreError::from)?,
+                    change: match c.change {
+                        Change::Added => "added",
+                        Change::Updated => "updated",
+                        Change::Removed => "removed",
+                    },
+                })
+            })
+            .collect()
+    }
+
+    pub fn settings(&self) -> Result<Settings, AppError> {
+        let core = self.core();
+        let on = |key| Ok::<_, AppError>(core.setting(key)?.as_deref() == Some("true"));
+        Ok(Settings {
+            auto_sync: on("auto_sync")?,
+            sidebar_labels: on("sidebar_labels")?,
+        })
+    }
+
+    pub fn set_settings(&self, settings: Settings) -> Result<Settings, AppError> {
+        {
+            let mut core = self.core();
+            core.set_setting("auto_sync", &settings.auto_sync.to_string())?;
+            core.set_setting("sidebar_labels", &settings.sidebar_labels.to_string())?;
+        }
+        self.settings()
+    }
+
+    /// Never waits: the announcement is made by its own task.
+    fn announce(&self, source: Option<Id>) {
+        if let Ok(network) = &self.network {
+            // Only refused once the announcing task is gone, with the backend.
+            let _ = network.news.send(source);
+        }
     }
 
     fn core(&self) -> MutexGuard<'_, Core> {
@@ -295,23 +388,76 @@ async fn serve(
     on_event: OnEvent,
 ) -> Result<Network, AppError> {
     let id = Identity::load_or_create(&key_path(db))?;
-    let node = Arc::new(Node::start(core, &id, reach, options).await?);
+    let node = Arc::new(Node::start(core.clone(), &id, reach, options).await?);
+    let (news, seen) = mpsc::unbounded_channel();
+    let announcing = tokio::spawn(announcing(node.clone(), core, seen));
     let serving = node.clone();
     let serving = tokio::spawn(async move {
         serving
             .serve(move |event| match event {
                 Event::Paired(peer) => on_event(AppEvent::Paired { name: peer.name }),
-                Event::Synced(_) => on_event(AppEvent::DataChanged),
+                Event::Changed(peer) => on_event(AppEvent::PeerChanged {
+                    id: peer.device_id.to_string(),
+                }),
+                // Giving our data changes nothing here.
+                Event::Sent(_) => {}
                 Event::Failed(e) => eprintln!("orgzr: connection failed: {e}"),
             })
             .await
     });
-    Ok(Network { node, serving })
+    Ok(Network {
+        node,
+        serving,
+        news,
+        announcing,
+    })
+}
+
+/// Tells the paired devices, all at once, each time there is something new. A device that
+/// cannot be reached is ignored.
+async fn announcing(
+    node: Arc<Node>,
+    core: SharedCore,
+    mut news: mpsc::UnboundedReceiver<Option<Id>>,
+) {
+    let mut calls = JoinSet::new();
+    while let Some(spared) = burst(&mut news).await {
+        let core = core.clone();
+        let peers = tokio::task::spawn_blocking(move || {
+            trusted(&core.lock().unwrap_or_else(PoisonError::into_inner))
+        });
+        let peers = peers.await.ok().and_then(Result::ok).unwrap_or_default();
+        for peer in peers.into_iter().filter(|p| Some(p.device_id) != spared) {
+            let node = node.clone();
+            calls.spawn(async move { node.announce(peer.device_id, None).await });
+        }
+        while calls.try_join_next().is_some() {}
+    }
+}
+
+/// Resolves `QUIET` after the next news, what came meanwhile included. Gives the device not to
+/// tell: the one everything was received from, if one alone. `None` when no more can come.
+async fn burst(news: &mut mpsc::UnboundedReceiver<Option<Id>>) -> Option<Option<Id>> {
+    let mut spared = news.recv().await?;
+    tokio::time::sleep(QUIET).await;
+    while let Ok(source) = news.try_recv() {
+        spared = spared.filter(|&id| source == Some(id));
+    }
+    Some(spared)
 }
 
 fn items(core: &mut Core) -> Result<Vec<ItemView>, AppError> {
     let items = core.shopz().list().map_err(CoreError::from)?;
     Ok(items.into_iter().map(Into::into).collect())
+}
+
+fn peer_view(core: &Core, peer: TrustedPeer) -> Result<PeerView, AppError> {
+    Ok(PeerView {
+        id: peer.device_id.to_string(),
+        name: peer.name,
+        paired_at: peer.paired_at,
+        received_at: core.received_at(peer.device_id)?,
+    })
 }
 
 fn trusted(core: &Core) -> Result<Vec<TrustedPeer>, AppError> {
@@ -333,9 +479,10 @@ fn parse_id(id: &str) -> Result<Id, AppError> {
 }
 
 /// The core merges only the plugs that have a strategy, so each one is named.
-fn merge_everything(core: &Core) -> Result<BTreeMap<String, Strategy>, AppError> {
-    let plugs = core.export(&[])?.plugs;
-    Ok(plugs.into_iter().map(|p| (p.id, Strategy::Merge)).collect())
+fn merge_everything(core: &Core) -> BTreeMap<String, Strategy> {
+    core.plug_ids()
+        .map(|id| (id.to_owned(), Strategy::Merge))
+        .collect()
 }
 
 /// The core only says why a plug was skipped in words.
@@ -361,8 +508,7 @@ mod tests {
         let theirs = Core::open_in_memory().unwrap();
         let mut snapshot = theirs.export(&["shopz"]).unwrap();
         let options = MergeOptions {
-            strategies: merge_everything(&ours).unwrap(),
-            acked_seq: None,
+            strategies: merge_everything(&ours),
         };
         let same = ours.merge(&snapshot, &options).unwrap();
         assert_eq!(status_of(&same), "ok");
@@ -370,5 +516,39 @@ mod tests {
         snapshot.plugs[0].version.major += 1;
         let newer = ours.merge(&snapshot, &options).unwrap();
         assert_eq!(status_of(&newer), "version_skipped");
+    }
+
+    #[tokio::test]
+    async fn news_within_a_second_are_one_burst() {
+        let (news, mut seen) = mpsc::unbounded_channel();
+        news.send(None).unwrap();
+        news.send(None).unwrap();
+        let start = tokio::time::Instant::now();
+        assert_eq!(burst(&mut seen).await, Some(None));
+        assert!(start.elapsed() >= QUIET);
+
+        let again = tokio::time::timeout(2 * QUIET, burst(&mut seen)).await;
+        assert!(again.is_err(), "the second news was announced on its own");
+
+        drop(news);
+        assert_eq!(burst(&mut seen).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_source_is_spared_only_if_the_burst_holds_nothing_else() {
+        let (a, b) = (Id::new(), Id::new());
+        for (burst_of, spared) in [
+            (vec![Some(a)], Some(a)),
+            (vec![Some(a), Some(a)], Some(a)),
+            (vec![Some(a), None], None),
+            (vec![None, Some(a)], None),
+            (vec![Some(a), Some(b)], None),
+        ] {
+            let (news, mut seen) = mpsc::unbounded_channel();
+            for source in &burst_of {
+                news.send(*source).unwrap();
+            }
+            assert_eq!(burst(&mut seen).await, Some(spared), "{burst_of:?}");
+        }
     }
 }

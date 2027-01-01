@@ -9,7 +9,7 @@ use orgzr_core::Core;
 use orgzr_net::{Identity, Node, Options, Reach};
 use tokio::time::timeout;
 
-const ALPN: &[u8] = b"orgzr/2";
+const ALPN: &[u8] = b"orgzr/3";
 
 /// A connection on which the first byte of a message was sent, so it stays in service.
 async fn occupy(

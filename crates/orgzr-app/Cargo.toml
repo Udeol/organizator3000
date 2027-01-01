@@ -1,6 +1,6 @@
 [package]
 name = "orgzr-app"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "orgzr GUI (Tauri 2): desktop and mobile"
 
@@ -26,7 +26,7 @@ rxing = { version = "0.9", default-features = false, features = ["encoding_rs", 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
-tokio = { version = "1.55.1", features = ["rt"] }
+tokio = { version = "1.55.1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

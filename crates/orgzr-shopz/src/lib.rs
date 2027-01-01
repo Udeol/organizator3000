@@ -163,6 +163,19 @@ impl<'a> Shopz<'a> {
             .ok_or_else(|| ShopzError::ItemNotFound(id.short()))
     }
 
+    /// The name of an item, removed or not.
+    pub fn name(&self, id: Id) -> Result<String> {
+        self.ctx
+            .conn()
+            .query_row(
+                "SELECT name FROM shopping_item WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| ShopzError::ItemNotFound(id.short()))
+    }
+
     /// Unchecked items first, then checked ones; each group in the order added.
     pub fn list(&self) -> Result<Vec<Item>> {
         let conn = self.ctx.conn();
@@ -309,6 +322,19 @@ mod tests {
         assert!(matches!(
             shop.add(item(" ", None)),
             Err(ShopzError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn the_name_of_a_removed_item_is_still_known() {
+        let (mut conn, device) = db();
+        let mut shop = Shopz::new(PlugCtx::new(&mut conn, device));
+        let id = shop.add(item("carrots", None)).unwrap().id;
+        shop.remove(id).unwrap();
+        assert_eq!(shop.name(id).unwrap(), "carrots");
+        assert!(matches!(
+            shop.name(Id::new()),
+            Err(ShopzError::ItemNotFound(_))
         ));
     }
 

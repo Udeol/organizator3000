@@ -10,11 +10,21 @@
 <body>
   <!-- The navigation of a computer window (IF-10); a phone has it in the headers. -->
   <nav id="sidebar">
-    <button type="button" data-open="list" data-i18n="list.title" data-shortcut="1"></button>
+    <button type="button" data-open="list" data-i18n-aria-label="list.title" data-shortcut="1">
+      <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M2 3h2.5l2 10h9l2-7.5H5"/><circle cx="8" cy="16.5" r="1"/><circle cx="14" cy="16.5" r="1"/></svg>
+      <span class="label" data-i18n="list.title"></span>
+    </button>
     <div>
-      <button type="button" data-open="devices" data-i18n="devices.title" data-shortcut="2"></button>
+    <button type="button" data-open="devices" data-i18n-aria-label="devices.title" data-shortcut="2">
+      <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 12.5V4h12.5v2M1.5 15.5H10"/><rect x="12.5" y="8.5" width="6" height="9" rx="1"/></svg>
+      <span class="label" data-i18n="devices.title"></span>
+    </button>
+    <button type="button" data-open="settings" data-i18n-aria-label="settings.title" data-shortcut=",">
+      <svg class="icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M8.6 2h2.8l.4 2.2 1.3.6 1.9-1.3 2 2-1.3 1.9.6 1.3 2.2.4v2.8l-2.2.4-.6 1.3 1.3 1.9-2 2-1.9-1.3-1.3.6-.4 2.2H8.6l-.4-2.2-1.3-.6L5 17l-2-2 1.3-1.9-.6-1.3-2.2-.4V8.6l2.2-.4.6-1.3L3 5l2-2 1.9 1.3 1.3-.6z"/><circle cx="10" cy="10" r="2.5"/></svg>
+      <span class="label" data-i18n="settings.title"></span>
+    </button>
       <button type="button" class="sync" data-shortcut="S">
-        <span class="dot"></span><span class="state"></span>
+        <span class="dot"></span><span class="state label"></span>
       </button>
     </div>
   </nav>
@@ -28,6 +38,8 @@
       </nav>
     </header>
     <div class="messages"></div>
+    <!-- One list, moved under the messages of the screen shown. -->
+    <ul id="changes"></ul>
     <form id="add">
       <input id="item" type="text" autocomplete="off" enterkeyhint="done" data-shortcut="N"
              data-i18n-placeholder="list.add" data-i18n-aria-label="list.add">
@@ -43,7 +55,10 @@
   <section id="screen-devices" class="screen" hidden>
     <header>
       <h1 tabindex="-1" data-i18n="devices.title"></h1>
-      <nav><button type="button" data-open="list" data-i18n="list.title"></button></nav>
+      <nav>
+        <button type="button" data-open="list" data-i18n="list.title"></button>
+        <button type="button" data-open="settings" data-i18n="settings.title"></button>
+      </nav>
     </header>
     <div class="messages"></div>
     <main>
@@ -57,6 +72,26 @@
       <button type="button" class="main" data-open="invite" data-i18n="devices.invite"></button>
       <button type="button" data-open="join" data-i18n="devices.join"></button>
     </footer>
+  </section>
+
+  <section id="screen-settings" class="screen" hidden>
+    <header>
+      <h1 tabindex="-1" data-i18n="settings.title"></h1>
+      <nav><button type="button" data-open="devices" data-i18n="devices.title"></button></nav>
+    </header>
+    <div class="messages"></div>
+    <main>
+      <fieldset>
+        <legend class="muted" data-i18n="settings.sync"></legend>
+        <label><input type="radio" name="auto_sync" value="false"><span><span data-i18n="settings.manual"></span><span class="muted" data-i18n="settings.manual_hint"></span></span></label>
+        <label><input type="radio" name="auto_sync" value="true"><span><span data-i18n="settings.auto"></span><span class="muted" data-i18n="settings.auto_hint"></span></span></label>
+      </fieldset>
+      <fieldset id="labels">
+        <legend class="muted" data-i18n="settings.labels"></legend>
+        <label><input type="radio" name="sidebar_labels" value="false"><span data-i18n="settings.labels_hidden"></span></label>
+        <label><input type="radio" name="sidebar_labels" value="true"><span data-i18n="settings.labels_shown"></span></label>
+      </fieldset>
+    </main>
   </section>
 
   <section id="screen-invite" class="screen" hidden>

@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 //! Shared helpers for the acceptance tests: devices on loopback, comparisons, and a plain iroh
-//! endpoint that speaks wire protocol v2 by hand (docs/specs/release-0.1.md, IF-3).
+//! endpoint that speaks wire protocol v3 by hand (docs/specs/release-0.1.md IF-3, as amended by
+//! docs/specs/receive-sync.md IF-13).
 
 use std::collections::BTreeMap;
 use std::future::{Future, IntoFuture};
@@ -27,7 +28,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::task::JoinHandle;
 
-pub const ALPN: &[u8] = b"orgzr/2";
+pub const ALPN: &[u8] = b"orgzr/3";
 /// Upper bound of any single wait in the tests.
 pub const LIMIT: Duration = Duration::from_secs(30);
 
@@ -518,6 +519,15 @@ impl Raw {
         parse_body(&body)
     }
 
+    /// The next message, or `None` if the other side sends none.
+    pub async fn try_recv_json(&mut self) -> Option<Value> {
+        let mut len = [0u8; 4];
+        within(self.recv.read_exact(&mut len)).await.ok()?;
+        let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+        within(self.recv.read_exact(&mut body)).await.ok()?;
+        Some(parse_body(&body))
+    }
+
     /// The caller closes first.
     pub fn close(&self) {
         self.conn.close(0u32.into(), b"done");
@@ -540,6 +550,20 @@ pub async fn raw_call(from: &Endpoint, to: EndpointAddr, request: &Value) -> Val
 
 pub fn pair_request(secret: &str, device_id: Id, name: &str) -> Value {
     json!({"type": "pair", "secret": secret, "device_id": device_id.to_string(), "name": name})
+}
+
+/// IF-13 (2): empty `plugs` means all of them.
+pub fn receive_request(device_id: Id, plugs: &[&str]) -> Value {
+    json!({"type": "receive", "device_id": device_id.to_string(), "plugs": plugs})
+}
+
+/// IF-13 (3).
+pub fn changed_request(device_id: Id) -> Value {
+    json!({"type": "changed", "device_id": device_id.to_string()})
+}
+
+pub fn snapshot_answer(snapshot: &Snapshot) -> Value {
+    json!({"type": "snapshot", "snapshot": snapshot})
 }
 
 pub fn error_answer(reason: &str) -> Value {
