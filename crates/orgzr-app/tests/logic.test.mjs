@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { createApp } from "../ui/logic.js";
+import { createApp, shortcut } from "../ui/logic.js";
 
 const answers = { shop_list: [], peers: [], device: { name: "A", sync_error: null }, invite_cancel: null };
 
@@ -52,4 +52,12 @@ test("an edit made during a sync leaves the dot hollow", async () => {
   finish([{ id: "b", name: "B", status: "ok" }]);
   await syncing;
   assert.equal(app.state.synced, false);
+});
+
+// On a French keyboard, the keys of the digit row answer "&" and "é" unless Shift is held.
+test("a digit shortcut is the key, whatever the layout writes on it", () => {
+  const press = (key, code) => shortcut({ key, code, metaKey: true });
+  assert.equal(press("&", "Digit1"), "list");
+  assert.equal(press("é", "Digit2"), "devices");
+  assert.equal(press("é", "KeyE"), null);
 });

@@ -1,6 +1,6 @@
 // Draws the state of logic.js and forwards what the user does. No rule of the app lives here.
 import { refused, scan } from "./camera.js";
-import { createApp, pickLanguage, translate } from "./logic.js";
+import { createApp, pickLanguage, shortcut, translate } from "./logic.js";
 import { openCamera } from "./viewfinder.js";
 
 const { core, event, app: tauriApp } = window.__TAURI__;
@@ -14,6 +14,8 @@ const dates = new Intl.DateTimeFormat(language, { dateStyle: "medium" });
 // What is on screen, to redraw only what changed: a redraw loses the focus and the selection.
 const drawn = {};
 let ticking;
+// The same condition as the two columns of style.css.
+const computerLayout = matchMedia("(min-width: 700px) and (min-height: 480px)");
 
 function element(tag, props, ...children) {
   const node = Object.assign(document.createElement(tag), props);
@@ -97,10 +99,18 @@ function drawList(state) {
   redraw("items", state.items, itemRow);
   $("empty").hidden = state.items.length > 0;
   $("clear").hidden = !state.items.some((item) => item.checked);
-  const sync = $("sync");
-  sync.disabled = state.syncing;
-  sync.classList.toggle("synced", state.synced);
-  sync.setAttribute("aria-label", dotLabel(state));
+}
+
+// The button of the phone header and the one of the sidebar, which also writes the state.
+function drawSync(state) {
+  const label = dotLabel(state);
+  for (const button of document.querySelectorAll(".sync")) {
+    button.disabled = state.syncing;
+    button.classList.toggle("synced", state.synced);
+    button.setAttribute("aria-label", label);
+    const words = button.querySelector(".state");
+    if (words) words.textContent = label;
+  }
 }
 
 function drawDevices(state) {
@@ -173,12 +183,24 @@ async function scanInvite() {
   await app.join(text);
 }
 
+// Every screen but the list belongs to Appareils.
+function markSection(screen) {
+  const current = screen === "list" ? "list" : "devices";
+  for (const button of document.querySelectorAll("#sidebar [data-open]")) {
+    if (button.dataset.open === current) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+}
+
 function arrive(screen) {
   for (const section of document.querySelectorAll(".screen")) {
     section.hidden = section.id !== `screen-${screen}`;
   }
   stopScan();
-  $(`screen-${screen}`).querySelector("h1").focus();
+  markSection(screen);
+  // On a computer, the list is ready to type; on a phone that would open the keyboard.
+  const typing = screen === "list" && computerLayout.matches;
+  (typing ? $("item") : $(`screen-${screen}`).querySelector("h1")).focus();
   if (screen !== "join") return;
   $("invite-text").value = "";
   if (android) scanInvite();
@@ -191,6 +213,7 @@ function render(state) {
     if (android) followBack(state.screen);
   }
   drawList(state);
+  drawSync(state);
   drawDevices(state);
   drawInvite(state);
   drawMessages(state);
@@ -207,6 +230,10 @@ function translatePage() {
   }
   for (const node of document.querySelectorAll("[data-i18n-aria-label]")) {
     node.setAttribute("aria-label", t(node.dataset.i18nAriaLabel));
+  }
+  const command = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl+";
+  for (const node of document.querySelectorAll("[data-shortcut]")) {
+    node.title = command + node.dataset.shortcut;
   }
 }
 
@@ -244,6 +271,30 @@ async function goBack() {
   else await app.back();
 }
 
+// Opening the screen already shown would drop its message.
+function show(screen) {
+  if (app.state.screen !== screen) app.open(screen);
+}
+
+const ACTIONS = {
+  add() {
+    show("list");
+    $("item").focus();
+  },
+  sync: () => app.pressSync(),
+  list: () => show("list"),
+  devices: () => show("devices"),
+  back: () => app.back(),
+};
+
+// While the confirmation is open, Escape is its own and closes it.
+function onKey(event) {
+  const action = shortcut(event);
+  if (!action || $("confirm").open) return;
+  event.preventDefault();
+  ACTIONS[action]();
+}
+
 // Listening takes the back button over from the system, which must keep it on the list:
 // there it leaves the app.
 let backTurn = Promise.resolve();
@@ -265,7 +316,10 @@ translatePage();
 for (const button of document.querySelectorAll("[data-open]")) {
   button.addEventListener("click", () => app.open(button.dataset.open));
 }
-$("sync").addEventListener("click", () => app.pressSync());
+for (const button of document.querySelectorAll(".sync")) {
+  button.addEventListener("click", ACTIONS.sync);
+}
+document.addEventListener("keydown", onKey);
 $("clear").addEventListener("click", () => app.clearChecked());
 $("from-plan").addEventListener("click", () => app.addFromPlan());
 $("copy").addEventListener("click", copyLink);

@@ -37,6 +37,17 @@ function syncLines(statuses) {
 // Where `back` leads; the list has no parent.
 const PARENTS = { devices: "list", invite: "devices", join: "devices" };
 
+const COMMAND_KEYS = { n: "add", s: "sync", 1: "list", 2: "devices" };
+
+/** The action of a keyboard event (IF-11), or null. */
+export function shortcut({ key, code, metaKey, ctrlKey, altKey, shiftKey }) {
+  if (altKey || shiftKey) return null;
+  if (!metaKey && !ctrlKey) return key === "Escape" ? "back" : null;
+  // A French keyboard writes "&" on the key of "1": the digit row counts by its position.
+  const digit = /^Digit(\d)$/.exec(code)?.[1];
+  return COMMAND_KEYS[digit ?? key.toLowerCase()] ?? null;
+}
+
 /** Runs tasks one at a time, each once the one before has settled. */
 function serial() {
   let last = Promise.resolve();

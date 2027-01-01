@@ -13,9 +13,9 @@
         "create": false,
         "backgroundColor": "#121016",
         "title": "orgzr",
-        "width": 420,
-        "height": 760,
-        "minWidth": 320,
+        "width": 960,
+        "height": 680,
+        "minWidth": 720,
         "minHeight": 480
       }
     ],
