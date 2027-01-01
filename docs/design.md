@@ -7,7 +7,8 @@ without its decoration.
 
 1. One accent colour, magenta, only for what is active: the text cursor, the sync dot, the one main action of a
    screen, a progress bar. Never for decoration.
-2. No box, card, shadow, border or icon. Space and text weight separate things.
+2. No box, card, shadow or border: space and text weight separate things. Icons in the navigation of a computer only, one
+   stroke, no fill; everything else is said in words.
 3. A screen shows its content and at most three controls. The rest is one step away.
 4. State is said in words when the user must act. When all is well, a dot is enough.
 5. Motion only shows work in progress, and stops under `prefers-reduced-motion`.
@@ -41,12 +42,14 @@ in muted text; a checked item is muted and struck through. At the bottom, the ad
 articles cochés` and `Ajouter depuis le menu` are muted text lines after the list, the first one only when an
 item is checked.
 
-The dot is the sync button. Hollow: not synced since the app started or since the last edit. Full: up to date.
-Pulsing: running. Its accessible name says the same in words. The messages of the spec (IF-5) appear on one muted
-line under the header.
+The dot is the sync button: it receives the changes of the other devices. Hollow: there may be something to receive.
+Full: everything was received. Pulsing: running. Its accessible name says the same in words. The messages of the spec (IF-5) appear on one muted
+line under the header, then what each device changed, by name.
 
-**Appareils**. This device's name, editable in place. The paired devices, one per line, with the date in muted
-text and `Retirer`. At the bottom, `Ajouter un appareil` (accent) and `Rejoindre un appareil`.
+**Appareils**. This device's name, editable in place. The paired devices, one per line, with the last
+reception in muted text and `Retirer`. `Réglages` in the header. At the bottom, `Ajouter un appareil` (accent) and `Rejoindre un appareil`.
+
+**Réglages**. Two groups of two radio buttons, applied at once: how to sync, and the labels of the sidebar.
 
 **QR code**. The code in the centre, the time left in the header, `Copier le lien` (accent) under the code,
 `Annuler` at the bottom.
@@ -56,9 +59,9 @@ text and `Retirer`. At the bottom, `Ajouter un appareil` (accent) and `Rejoindre
 Same rules, another layout (`docs/specs/desktop-and-camera.md`, IF-10): a phone screen in a window is not a computer
 app.
 
-- A 200 px sidebar on the same background: space separates it, not a line. `Courses` at the top; `Appareils` and the
-  sync dot with its state in words at the bottom. The current section is in `--text`, the other muted: the accent
-  stays on the dot and the main action.
+- A 64 px sidebar of icons on the same background: space separates it, not a line. Courses at the top; Appareils,
+  Réglages and the sync dot at the bottom. The name and the shortcut are in the tooltip; a setting shows the names, on
+  200 px. The current section is in `--text`, the others muted: the accent stays on the dot and the main action.
 - The content is 640 px wide at most, next to the sidebar, not centred: the list stays where the eye left it.
 - The add field is above the list, and ready to type.
 - Everything starts on the left edge of the content, the actions right under what they act on: nothing is centred, and
