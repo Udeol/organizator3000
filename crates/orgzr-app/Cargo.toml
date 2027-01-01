@@ -1,6 +1,6 @@
 [package]
 name = "orgzr-app"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "orgzr GUI (Tauri 2): desktop and mobile"
 

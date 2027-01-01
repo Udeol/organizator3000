@@ -11,7 +11,7 @@ Ids refer to `docs/specs/release-0.1.md`.
 1. Build: `./scripts/release.sh`. The files are in `dist/`.
 2. Mac: open the `.dmg`, drag orgzr to Applications, open it.
    macOS may ask for access to the local network. Accept: without it, sync goes through a relay and is slower.
-3. Phone: allow USB debugging, plug it in, then `adb install -r dist/orgzr-0.1.0.apk`.
+3. Phone: allow USB debugging, plug it in, then `adb install -r dist/orgzr-0.1.1.apk`.
    Without a cable: copy the `.apk` to the phone and open it; Android asks to allow the installation.
 
 The Mac app opens the same list as the `orgzr` command.
