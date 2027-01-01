@@ -807,18 +807,12 @@ fn merge_row(
     if m.keep_edited_row(cells, &mut picks) {
         report.resurrected += 1;
     }
-    let writes: Vec<Write> = cells
-        .iter()
-        .zip(&picks)
-        .filter_map(|(cell, side)| m.write(cell, *side))
-        .collect();
-    report.updated += writes
-        .iter()
-        .filter(|w| {
-            let taken = |(c, side): (&Cell, &Side)| c.column == w.column && *side == Side::Remote;
-            cells.iter().zip(&picks).any(taken)
-        })
-        .count();
+    let mut writes = Vec::new();
+    for (cell, side) in cells.iter().zip(picks) {
+        let write = m.write(cell, side);
+        report.updated += usize::from(write.is_some() && side == Side::Remote);
+        writes.extend(write);
+    }
     store(tx, table, id, &writes)?;
     Ok(change_of(cells, &writes))
 }
