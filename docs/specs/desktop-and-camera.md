@@ -69,8 +69,9 @@ the image off the screen.
 
 The screen: on Android, Rejoindre un appareil opens the back camera at once. The image is a square in the page, and
 the part read is the part shown. The camera stops when the app goes to the
-background and opens again when it comes back. It does not open while a pairing runs. `Coller un lien` replaces it with the field. A refused camera shows
-`join.camera_denied`, any other failure `join.camera_failed`; both leave the field to paste.
+background and opens again when it comes back. It does not open while a pairing runs. `Coller un lien` replaces it with
+the field. A refused camera shows `join.camera_denied`, any other failure `join.camera_failed`; both leave the field to
+paste.
 
 ### IF-10: Layout on a computer
 
@@ -105,7 +106,8 @@ columns. Below either, the phone layout is unchanged.
 The digits count by their place on the keyboard (`code` is `Digit1`, `Digit2`): a French keyboard writes `&` and `é`
 there. Anything else, or the same keys with Alt or Shift, answers null. The letter may come in upper case (Caps Lock).
 While the confirmation is open, no shortcut acts: Escape closes it. The sidebar entries and the add field say
-their shortcut in a tooltip (`title`), with `⌘` on a Mac and `Ctrl+` elsewhere; no tooltip on Android. An entry of the sidebar already shown does nothing when clicked: its message stays.
+their shortcut in a tooltip (`title`), with `⌘` on a Mac and `Ctrl+` elsewhere; no tooltip on Android. An entry of the
+sidebar already shown does nothing when clicked: its message stays.
 
 Sync without any paired device (button or shortcut) opens Appareils from Courses only: elsewhere the user is already
 there, and opening it again would drop a name being typed or an invite being shown.
@@ -135,8 +137,8 @@ Shortcuts (`crates/orgzr-app/tests/acceptance_desktop.test.mjs`)
 - AC-65: given no paired device and the screen devices, invite or join, when sync is pressed, then the screen stays and
   no command is invoked; from the list, devices opens as before.
 
-Camera of the page (`crates/orgzr-app/tests/acceptance_camera.test.mjs`, with a fake `navigator.mediaDevices`, `document`
-and `video`)
+Camera of the page (`crates/orgzr-app/tests/acceptance_camera.test.mjs`, with a fake `navigator.mediaDevices`,
+`document` and `video`)
 - AC-66: given an open camera whose video track has ended, when `frame()` is called, then it throws.
 - AC-67: given an open camera, when `close()` is called, then its tracks are stopped and `video.srcObject` is null; when
   `video` already shows the stream of a later camera, that stream stays.
