@@ -39,7 +39,8 @@ test("an empty item is not sent", async () => {
   assert.deepEqual(sent, []);
 });
 
-test("an edit made during a sync leaves the dot hollow", async () => {
+// receive-sync IF-16: a local edit does not change the dot.
+test("an edit made during a reception does not change the dot", async () => {
   let finish;
   const { app } = launch({
     peers: [{ id: "b", name: "B", paired_at: 1 }],
@@ -51,7 +52,7 @@ test("an edit made during a sync leaves the dot hollow", async () => {
   await app.add("milk");
   finish([{ id: "b", name: "B", status: "ok" }]);
   await syncing;
-  assert.equal(app.state.synced, false);
+  assert.equal(app.state.synced, true);
 });
 
 // On a French keyboard, the keys of the digit row answer "&" and "é" unless Shift is held.

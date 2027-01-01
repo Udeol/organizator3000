@@ -1,4 +1,5 @@
-//! The `orgzr` binary: release-0.1 AC-21 to AC-25 and AC-46
+//! spec: docs/specs/receive-sync.md
+//! The `orgzr` binary: receive-sync AC-85 and AC-86, release-0.1 AC-21, AC-23 to AC-25 and AC-46
 //! (network commands over loopback) and the
 //! sync-network criteria it keeps (`sn_ac_*`).
 
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use orgzr_core::kit::Id;
 use orgzr_core::{Core, TrustedPeer};
+use orgzr_net::{Identity, Node, Options, Reach, key_path};
 
 const BIN: &str = env!("CARGO_BIN_EXE_orgzr");
 const LIMIT: Duration = Duration::from_secs(10);
@@ -255,36 +257,128 @@ fn ac_21_invite_and_join_pair_both_databases() {
     assert!(ok(&b, &["peer", "list"]).stdout.contains("Alice"));
 }
 
-#[test]
-fn ac_22_sync_serve_and_sync_with_converge() {
-    let dir = TempDir::new();
-    let (a, b, out_a, out_b) = pair_through_cli(&dir);
+/// Two paired databases: Alice with "milk", Bob with "bread".
+fn paired_with_one_item_each(dir: &TempDir) -> (PathBuf, PathBuf) {
+    let (a, b, out_a, out_b) = pair_through_cli(dir);
     assert_success(&out_a);
     assert_success(&out_b);
     ok(&a, &["shop", "add", "milk"]);
     ok(&b, &["shop", "add", "bread"]);
+    (a, b)
+}
 
+/// `sync serve` on `server` and `sync with <peer> <args>` on `caller`.
+fn serve_and_call(server: &Path, caller: &Path, peer: &str, args: &[&str]) -> (Out, Out) {
+    let serving = spawn(server, &["sync", "serve", "--loopback"]);
+    let addr = serving.listen_addr();
+    assert!(addr.starts_with("127.0.0.1:"), "{addr}");
+    let mut call = vec!["sync", "with", peer, "--loopback", &addr];
+    call.extend_from_slice(args);
+    let out_caller = run(caller, &call);
+    (serving.finish(), out_caller)
+}
+
+fn holds(db: &Path, names: &[&str]) {
+    let lines = sorted_shop_list(db);
+    assert_eq!(lines.len(), names.len(), "{lines:?}");
+    for name in names {
+        assert!(lines.iter().any(|l| l.contains(name)), "{name}: {lines:?}");
+    }
+}
+
+#[test]
+fn ac85_sync_with_receives_and_sync_serve_only_sends() {
+    let dir = TempDir::new();
+    let (a, b) = paired_with_one_item_each(&dir);
+
+    let (out_a, out_b) = serve_and_call(&a, &b, "Alice", &[]);
+
+    assert_success(&out_b);
+    assert_success(&out_a);
+    assert!(
+        out_b.stdout.contains("Received from Alice."),
+        "{}",
+        out_b.stdout
+    );
+    assert!(out_a.stdout.contains("Sent to Bob."), "{}", out_a.stdout);
+    holds(&b, &["milk", "bread"]);
+    holds(&a, &["milk"]);
+}
+
+#[test]
+fn ac86_mirror_me_is_refused_without_connecting() {
+    let dir = TempDir::new();
+    let (a, _) = with_peer_bob(&dir, 7);
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+
+    for strategy in ["mirror-me", "shopz=mirror-me"] {
+        let out = run(
+            &a,
+            &["sync", "with", "Bob", "--loopback", &addr, "-s", strategy],
+        );
+
+        assert_eq!(out.code, Some(1), "{}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains(
+                "Error: mirror-me would change nothing here: run mirror-them on the other device"
+            ),
+            "{strategy}: {}",
+            out.stderr
+        );
+        assert!(
+            socket.recv_from(&mut [0u8; 2048]).is_err(),
+            "{strategy}: it connected"
+        );
+    }
+}
+
+#[test]
+fn ac86_mirror_them_applies_here_only() {
+    let dir = TempDir::new();
+    let (a, b) = paired_with_one_item_each(&dir);
+
+    let (out_a, out_b) = serve_and_call(&a, &b, "Alice", &["-s", "mirror-them"]);
+
+    assert_success(&out_b);
+    assert_success(&out_a);
+    holds(&b, &["milk"]);
+    holds(&a, &["milk"]);
+}
+
+#[test]
+fn if14_an_announcement_does_not_end_sync_serve() {
+    let dir = TempDir::new();
+    let (a, b) = paired_with_one_item_each(&dir);
     let server = spawn(&a, &["sync", "serve", "--loopback"]);
     let addr = server.listen_addr();
-    assert!(addr.starts_with("127.0.0.1:"), "{addr}");
+
+    // Bob announces, through the library: the CLI has no command for it.
+    let core = Core::open(&b).unwrap();
+    let alice = core.trusted_peers().unwrap().remove(0).device_id;
+    let identity = Identity::load_or_create(&key_path(&b)).unwrap();
+    let core = Arc::new(Mutex::new(core));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let node = Node::start(core, &identity, Reach::Loopback, Options::default())
+            .await
+            .unwrap();
+        tokio::time::timeout(LIMIT, node.announce(alice, Some(addr.parse().unwrap())))
+            .await
+            .expect("announce")
+            .unwrap();
+        node.close().await;
+    });
+    drop(runtime);
+
     let out_b = run(&b, &["sync", "with", "Alice", "--loopback", &addr]);
     let out_a = server.finish();
 
     assert_success(&out_b);
     assert_success(&out_a);
-    assert!(
-        out_b.stdout.contains("Synced with Alice."),
-        "{}",
-        out_b.stdout
-    );
-    assert!(
-        out_a.stdout.contains("Synced with Bob."),
-        "{}",
-        out_a.stdout
-    );
-    let (la, lb) = (sorted_shop_list(&a), sorted_shop_list(&b));
-    assert_eq!(la, lb);
-    assert!(la.iter().any(|l| l.contains("milk")) && la.iter().any(|l| l.contains("bread")));
+    assert!(out_a.stdout.contains("Sent to Bob."), "{}", out_a.stdout);
+    holds(&b, &["milk", "bread"]);
 }
 
 /// IF-4: a failed connection from a stranger is reported and the command keeps waiting.
@@ -309,11 +403,7 @@ fn if4_a_stranger_does_not_end_sync_serve() {
 
     assert_success(&out_b);
     assert_success(&out_a);
-    assert!(
-        out_a.stdout.contains("Synced with Bob."),
-        "{}",
-        out_a.stdout
-    );
+    assert!(out_a.stdout.contains("Sent to Bob."), "{}", out_a.stdout);
     assert!(!out_a.stderr.trim().is_empty(), "the failure is printed");
 }
 

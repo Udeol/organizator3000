@@ -1,3 +1,4 @@
+//! spec: docs/specs/receive-sync.md
 //! release-0.1 AC-1 to AC-8, AC-40 and AC-43: pairing by invite, over loopback iroh.
 
 mod common;
@@ -60,7 +61,7 @@ async fn ac_1_join_stores_each_side_and_reports_paired() {
     let paired = match a.event().await {
         Event::Paired(peer) => peer,
         Event::Failed(e) => panic!("Failed: {e:?}"),
-        Event::Synced(_) => panic!("expected Paired, got Synced"),
+        Event::Sent(_) | Event::Changed(_) => panic!("expected Paired"),
     };
 
     let (peers_a, peers_b) = (a.peers(), b.peers());

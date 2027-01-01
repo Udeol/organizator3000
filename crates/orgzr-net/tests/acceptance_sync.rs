@@ -1,4 +1,6 @@
-//! release-0.1 AC-9 to AC-20 and AC-41 to AC-45: sync sessions over loopback iroh.
+//! spec: docs/specs/receive-sync.md
+//! Receiving over loopback iroh: receive-sync AC-74 to AC-84, and the release-0.1 criteria it keeps
+//! (AC-11, AC-13, AC-15 to AC-17, AC-44, AC-53) with `receive_from`.
 
 mod common;
 
@@ -13,38 +15,57 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use orgzr_core::kit::Id;
 use orgzr_core::shopz::NewItem;
-use orgzr_core::taskz::{NewTask, TaskPatch};
-use orgzr_core::{MergeOptions, Snapshot, Strategy};
+use orgzr_core::taskz::NewTask;
+use orgzr_core::{Core, Snapshot, Strategy, TrustedPeer};
 use orgzr_net::{EndpointAddr, Event, Identity, NetError, Options, SessionReport};
 use serde_json::{Value, json};
 
 const MIB: usize = 1024 * 1024;
 
-async fn sync_at(
-    from: &Device,
+async fn receive_at(
+    to: &Device,
     peer: Id,
     addr: Option<SocketAddr>,
     strategies: BTreeMap<String, Strategy>,
 ) -> Result<SessionReport, NetError> {
-    within(from.node.sync_with(peer, addr, &[], strategies)).await
+    within(to.node.receive_from(peer, addr, &[], strategies)).await
 }
 
-async fn try_sync(from: &Device, to: &Device) -> Result<SessionReport, NetError> {
-    sync_at(from, to.device_id(), Some(to.socket()), all_merge()).await
+/// `to` receives from `from`.
+async fn try_receive(to: &Device, from: &Device) -> Result<SessionReport, NetError> {
+    receive_at(to, from.device_id(), Some(from.socket()), all_merge()).await
 }
 
-async fn sync(from: &Device, to: &Device) -> SessionReport {
-    try_sync(from, to)
+async fn receive(to: &Device, from: &Device) -> SessionReport {
+    try_receive(to, from)
         .await
-        .unwrap_or_else(|e| panic!("sync: {e:?}"))
+        .unwrap_or_else(|e| panic!("receive: {e:?}"))
 }
 
-async fn synced_event(device: &mut Device) -> SessionReport {
+async fn announce_to(from: &Device, to: &Device) {
+    within(from.node.announce(to.device_id(), Some(to.socket())))
+        .await
+        .unwrap_or_else(|e| panic!("announce: {e:?}"));
+}
+
+async fn sent_event(device: &mut Device) -> TrustedPeer {
     match device.event().await {
-        Event::Synced(report) => report,
+        Event::Sent(peer) => peer,
         Event::Failed(e) => panic!("Failed: {e:?}"),
-        Event::Paired(_) => panic!("expected Synced, got Paired"),
+        _ => panic!("expected Sent"),
     }
+}
+
+async fn changed_event(device: &mut Device) -> TrustedPeer {
+    match device.event().await {
+        Event::Changed(peer) => peer,
+        Event::Failed(e) => panic!("Failed: {e:?}"),
+        _ => panic!("expected Changed"),
+    }
+}
+
+fn changes(report: &SessionReport) -> usize {
+    report.merge.plugs.iter().map(|p| p.changes.len()).sum()
 }
 
 fn counts(report: &SessionReport) -> (usize, usize, usize, usize, usize) {
@@ -52,55 +73,185 @@ fn counts(report: &SessionReport) -> (usize, usize, usize, usize, usize) {
     (t.inserted, t.updated, t.conflicts, t.resurrected, t.removed)
 }
 
-fn sync_request(device_id: Id, snapshot: &Snapshot) -> Value {
-    json!({"type": "sync", "device_id": device_id.to_string(), "snapshot": snapshot})
+fn item_names(core: &mut Core) -> Vec<String> {
+    let mut names: Vec<String> = core
+        .shopz()
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|i| i.name)
+        .collect();
+    names.sort();
+    names
 }
 
-/// A caller played by hand that `a` trusts, with one item and one task of its own.
-async fn trusted_raw(a: &Device) -> (iroh::Endpoint, orgzr_core::Core, Snapshot) {
+/// A caller played by hand that `a` trusts, with its own core.
+async fn trusted_raw(a: &Device) -> (iroh::Endpoint, Core) {
     let endpoint = raw_endpoint(ALPN, None).await;
-    let mut core = orgzr_core::Core::open_in_memory().unwrap();
-    add_data(&mut core, "bread", "water plants");
+    let core = Core::open_in_memory().unwrap();
     trust_key(&mut a.lock(), core.device_id(), raw_key(&endpoint), "Raw");
-    let mut snapshot = core.export(&[]).unwrap();
-    snapshot.strategies = all_merge();
-    (endpoint, core, snapshot)
+    (endpoint, core)
+}
+
+// --- AC-74 and AC-75 ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac74_receiving_brings_the_changes_here_and_leaves_the_other_as_it_was() {
+    let (mut a, mut b) = paired().await;
+    a.add_data("milk", "call plumber");
+    b.add_data("bread", "water plants");
+    let before_b = b.state();
+
+    let report = receive(&a, &b).await;
+
+    assert_eq!(report.peer.device_id, b.device_id());
+    assert_eq!(total(&report.merge).inserted, 2);
+    assert_eq!(changes(&report), 2);
+    assert_eq!(item_names(&mut a.lock()), ["bread", "milk"]);
+    assert_eq!(titles(&mut a.lock()), ["call plumber", "water plants"]);
+    assert_eq!(sent_event(&mut b).await.device_id, a.device_id());
+    assert_eq!(b.state(), before_b);
+
+    receive(&b, &a).await;
+
+    assert_eq!(sent_event(&mut a).await.device_id, b.device_id());
+    assert_converged(&a, &b);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ac_9_sync_converges_and_each_side_reports_what_it_received() {
-    let (mut a, b) = paired().await;
+async fn if13_only_the_asked_plugs_are_answered() {
+    let mut a = device("Alice").await;
     a.add_data("milk", "call plumber");
-    b.add_data("bread", "water plants");
+    let (endpoint, core) = trusted_raw(&a).await;
 
-    let report_b = sync(&b, &a).await;
-    let report_a = synced_event(&mut a).await;
+    let request = receive_request(core.device_id(), &["shopz", "nosuchplug"]);
+    let answer = raw_call(&endpoint, a.node.addr(), &request).await;
 
-    assert_converged(&a, &b);
-    assert_eq!(a.lock().shopz().list().unwrap().len(), 2);
-    assert_eq!(titles(&mut a.lock()), vec!["call plumber", "water plants"]);
-    assert_eq!(report_a.peer.device_id, b.device_id());
-    assert_eq!(report_b.peer.device_id, a.device_id());
-    // One shop row and one task row each way.
-    assert_eq!(total(&report_a.merge).inserted, 2);
-    assert_eq!(total(&report_b.merge).inserted, 2);
+    assert_eq!(answer["type"], "snapshot", "{answer}");
+    let snapshot: Snapshot = serde_json::from_value(answer["snapshot"].clone()).unwrap();
+    let plugs: Vec<&str> = snapshot.plugs.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(plugs, ["shopz"]);
+    assert_eq!(snapshot.device_id, a.device_id());
+    assert_eq!(sent_event(&mut a).await.device_id, core.device_id());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ac_10_a_second_sync_without_edits_changes_nothing() {
+async fn ac75_a_second_reception_without_edits_shows_no_change() {
+    let (a, b) = paired().await;
+    a.add_data("milk", "call plumber");
+    b.add_data("bread", "water plants");
+    assert_eq!(changes(&receive(&a, &b).await), 2, "control");
+
+    let report = receive(&a, &b).await;
+
+    assert_eq!(changes(&report), 0);
+    assert_eq!(counts(&report), (0, 0, 0, 0, 0));
+}
+
+// --- AC-76 ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac76_a_device_id_that_is_not_the_one_of_the_key_is_untrusted() {
+    let mut a = device("Alice").await;
+    a.add_data("milk", "call plumber");
+    let (endpoint, core) = trusted_raw(&a).await;
+    let b = device("Bob").await;
+    a.trust(&b, "Bob");
+    let stranger = raw_endpoint(ALPN, None).await;
+    let before = a.state();
+
+    // Another id, the id of another trusted peer, and a paired id under a key nobody knows.
+    for (from, claimed) in [
+        (&endpoint, Id::new()),
+        (&endpoint, b.device_id()),
+        (&stranger, core.device_id()),
+    ] {
+        for request in [receive_request(claimed, &[]), changed_request(claimed)] {
+            let answer = raw_call(from, a.node.addr(), &request).await;
+            assert_eq!(answer, error_answer("untrusted"), "{request}");
+            match a.event().await {
+                Event::Failed(NetError::UntrustedPeer) => {}
+                Event::Failed(e) => panic!("{request}: {e:?}"),
+                _ => panic!("{request}: expected Failed"),
+            }
+        }
+    }
+    assert_eq!(a.state(), before);
+
+    // Control: the same caller with its own id is served.
+    let request = receive_request(core.device_id(), &[]);
+    let answer = raw_call(&endpoint, a.node.addr(), &request).await;
+    assert_eq!(answer["type"], "snapshot", "{answer}");
+    let request = changed_request(core.device_id());
+    let answer = raw_call(&endpoint, a.node.addr(), &request).await;
+    assert_eq!(answer, json!({"type": "noted"}));
+}
+
+// --- AC-77 ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac77_an_announcement_is_reported_and_changes_nothing() {
     let (mut a, b) = paired().await;
     a.add_data("milk", "call plumber");
     b.add_data("bread", "water plants");
-    sync(&b, &a).await;
-    synced_event(&mut a).await;
+    let (before_a, before_b) = (a.state(), b.state());
 
-    let report_b = sync(&b, &a).await;
-    let report_a = synced_event(&mut a).await;
+    announce_to(&b, &a).await;
 
-    assert_eq!(counts(&report_a), (0, 0, 0, 0, 0));
-    assert_eq!(counts(&report_b), (0, 0, 0, 0, 0));
-    assert_converged(&a, &b);
+    assert_eq!(changed_event(&mut a).await.device_id, b.device_id());
+    assert_eq!(a.state(), before_a);
+    assert_eq!(b.state(), before_b);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac77_announcing_to_a_device_that_is_not_running_is_unreachable() {
+    let a = device_with(
+        "Alice",
+        Options {
+            connect_timeout: Duration::from_millis(500),
+            ..opts()
+        },
+    )
+    .await;
+    let peer = Id::new();
+    trust_key(
+        &mut a.lock(),
+        peer,
+        Identity::generate().public_key(),
+        "Bob",
+    );
+    // A bound socket that never answers: nothing else can take the port.
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+    let result = within(a.node.announce(peer, Some(silent.local_addr().unwrap()))).await;
+
+    let e = err_of(result);
+    assert!(matches!(e, NetError::Unreachable), "{e:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn if13_announce_sends_the_changed_request() {
+    let a = device("Alice").await;
+    a.add_data("milk", "call plumber");
+    let endpoint = raw_endpoint(ALPN, None).await;
+    let peer = Id::new();
+    trust_key(&mut a.lock(), peer, raw_key(&endpoint), "Raw");
+
+    let serve = async {
+        let mut raw = Raw::accept(&endpoint).await;
+        let request = raw.recv_json().await;
+        raw.send_json(&json!({"type": "noted"})).await;
+        raw.wait_closed().await;
+        request
+    };
+    let call = within(a.node.announce(peer, Some(raw_socket(&endpoint))));
+    let (request, result) = tokio::join!(serve, call);
+
+    result.unwrap_or_else(|e| panic!("announce: {e:?}"));
+    assert_eq!(request, changed_request(a.device_id()));
+}
+
+// --- Kept: AC-11 ---
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ac_11_an_untrusted_caller_is_refused_and_nothing_changes() {
@@ -111,7 +262,7 @@ async fn ac_11_an_untrusted_caller_is_refused_and_nothing_changes() {
     c.add_data("bread", "water plants");
     let (before_a, before_c) = (a.state(), c.state());
 
-    let e = err_of(try_sync(&c, &a).await);
+    let e = err_of(try_receive(&c, &a).await);
 
     assert!(matches!(e, NetError::UntrustedPeer), "{e:?}");
     assert_eq!(a.state(), before_a);
@@ -142,16 +293,16 @@ async fn ac_11_a_copy_of_a_trusted_database_with_another_key_is_refused() {
     a.add_data("milk", "call plumber");
     let before = a.state();
 
-    let e = err_of(try_sync(&c, &a).await);
+    let e = err_of(try_receive(&c, &a).await);
 
     assert!(matches!(e, NetError::UntrustedPeer), "{e:?}");
     assert_eq!(a.state(), before);
 }
 
-/// EC-4: a removed device with a long list is told it is not trusted, not that it is too large.
+/// EC-4: a removed device with a long list is told it is not trusted.
 #[tokio::test(flavor = "multi_thread")]
 async fn ac_11_a_stranger_with_200_shopping_items_is_refused_as_untrusted() {
-    let mut a = device("Alice").await;
+    let a = device("Alice").await;
     let c = device("Carol").await;
     c.trust(&a, "Alice");
     a.add_data("milk", "call plumber");
@@ -161,16 +312,11 @@ async fn ac_11_a_stranger_with_200_shopping_items_is_refused_as_untrusted() {
             .add(NewItem::new(format!("item {n}"), None))
             .unwrap();
     }
-    let snapshot = c.lock().export(&[]).unwrap();
-    let size = serde_json::to_vec(&snapshot).unwrap().len();
-    assert!(size > 64 * 1024, "control: over the limit, {size} bytes");
     let (before_a, before_c) = (a.state(), c.state());
 
-    let e = err_of(try_sync(&c, &a).await);
+    let e = err_of(try_receive(&c, &a).await);
 
     assert!(matches!(e, NetError::UntrustedPeer), "{e:?}");
-    let e = a.failure().await;
-    assert!(matches!(e, NetError::MessageTooLarge { .. }), "{e:?}");
     assert_eq!(a.state(), before_a);
     assert_eq!(c.state(), before_c);
 }
@@ -201,7 +347,7 @@ async fn if3_another_key_at_the_peer_address_receives_no_request() {
         }
     });
 
-    let result = sync_at(&a, bob_device, Some(addr), all_merge()).await;
+    let result = receive_at(&a, bob_device, Some(addr), all_merge()).await;
 
     assert!(result.is_err());
     assert_eq!(a.state(), before);
@@ -218,34 +364,14 @@ async fn if3_another_key_at_the_peer_address_receives_no_request() {
         raw.wait_closed().await;
         request
     };
-    let call = sync_at(&a, bob_device, Some(raw_socket(&bob)), all_merge());
+    let call = receive_at(&a, bob_device, Some(raw_socket(&bob)), all_merge());
     let (request, _) = tokio::join!(serve, call);
-    assert_eq!(request["type"], "sync");
+    assert_eq!(request["type"], "receive");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ac_12_a_snapshot_of_another_device_is_a_protocol_error() {
-    let a = device("Alice").await;
-    a.add_data("milk", "call plumber");
-    let (endpoint, core, snapshot) = trusted_raw(&a).await;
-    let before = a.state();
-    let mut foreign = snapshot.clone();
-    foreign.device_id = Id::new();
-
-    let request = sync_request(core.device_id(), &foreign);
-    let answer = raw_call(&endpoint, a.node.addr(), &request).await;
-
-    assert_eq!(answer, error_answer("protocol"));
-    assert_eq!(a.state(), before);
-    // Control: the same caller with its own snapshot is served.
-    let request = sync_request(core.device_id(), &snapshot);
-    let answer = raw_call(&endpoint, a.node.addr(), &request).await;
-    assert_eq!(answer["type"], "synced", "{answer}");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn ac_13_a_large_database_converges() {
-    let (mut a, b) = paired().await;
+async fn ac_13_a_large_database_is_received() {
+    let (a, b) = paired().await;
     {
         let mut core = a.lock();
         for n in 0..2000 {
@@ -259,18 +385,18 @@ async fn ac_13_a_large_database_converges() {
     }
     b.lock().taskz().add(NewTask::new("only on b")).unwrap();
 
-    sync(&b, &a).await;
-    synced_event(&mut a).await;
+    receive(&b, &a).await;
 
-    assert_converged(&a, &b);
-    assert_eq!(a.lock().taskz().list().unwrap().len(), 2001);
     assert_eq!(b.lock().taskz().list().unwrap().len(), 2001);
+    assert_eq!(a.lock().taskz().list().unwrap().len(), 2000);
 }
 
-/// A sync request whose decompressed size is above `size` bytes.
+// --- AC-78 ---
+
+/// A request whose decompressed size is above `size` bytes.
 fn bomb(size: usize) -> Vec<u8> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(br#"{"type":"sync","pad":""#).unwrap();
+    encoder.write_all(br#"{"type":"receive","pad":""#).unwrap();
     let chunk = vec![b'a'; 64 * 1024];
     for _ in 0..size.div_ceil(chunk.len()) {
         encoder.write_all(&chunk).unwrap();
@@ -298,30 +424,99 @@ fn framed(body: &[u8]) -> Vec<u8> {
     bytes
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn ac_14_a_trusted_caller_is_limited_to_64_mib() {
-    let mut a = device("Alice").await;
-    a.add_data("milk", "call plumber");
-    let (endpoint, _core, _) = trusted_raw(&a).await;
-
-    for announced in [(64 * MIB + 1) as u32, u32::MAX] {
-        assert_too_large(&mut a, &endpoint, &announced.to_be_bytes(), "too_large").await;
+/// Above 64 KiB, announced or once expanded.
+async fn assert_over_64_kib_is_refused(a: &mut Device, from: &iroh::Endpoint, reason: &str) {
+    for announced in [(64 * 1024 + 1) as u32, u32::MAX] {
+        assert_too_large(a, from, &announced.to_be_bytes(), reason).await;
     }
-    let body = framed(&bomb(64 * MIB + 1));
-    assert_too_large(&mut a, &endpoint, &body, "too_large").await;
+    let body = bomb(128 * 1024);
+    assert!(body.len() < 64 * 1024, "only the decompressed size is over");
+    assert_too_large(a, from, &framed(&body), reason).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ac_14_an_untrusted_caller_is_limited_to_64_kib() {
+async fn ac78_a_trusted_peer_is_limited_to_64_kib() {
+    let mut a = device("Alice").await;
+    a.add_data("milk", "call plumber");
+    let (endpoint, _core) = trusted_raw(&a).await;
+
+    assert_over_64_kib_is_refused(&mut a, &endpoint, "too_large").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac78_a_stranger_is_limited_to_64_kib() {
     let mut a = device("Alice").await;
     a.add_data("milk", "call plumber");
     let stranger = raw_endpoint(ALPN, None).await;
 
-    let announced = (64 * 1024 + 1) as u32;
-    assert_too_large(&mut a, &stranger, &announced.to_be_bytes(), "untrusted").await;
-    let body = bomb(128 * 1024);
-    assert!(body.len() < 64 * 1024, "only the decompressed size is over");
-    assert_too_large(&mut a, &stranger, &framed(&body), "untrusted").await;
+    assert_over_64_kib_is_refused(&mut a, &stranger, "untrusted").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac78_a_trusted_request_slower_than_the_hello_timeout_is_not_served() {
+    let mut a = device_with(
+        "Alice",
+        Options {
+            hello_timeout: Duration::from_millis(300),
+            ..opts()
+        },
+    )
+    .await;
+    let (endpoint, core) = trusted_raw(&a).await;
+    let request = receive_request(core.device_id(), &[]);
+    let body = framed(&gzip(&serde_json::to_vec(&request).unwrap()));
+
+    let mut raw = Raw::connect(&endpoint, a.node.addr()).await;
+    let writing = tokio::spawn(async move {
+        for piece in body.chunks(body.len().div_ceil(10)) {
+            if raw.send.write_all(piece).await.is_err() {
+                break;
+            }
+            // The slowness is what is tested.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        raw
+    });
+
+    match a.event().await {
+        Event::Failed(NetError::Timeout) => {}
+        Event::Failed(e) => panic!("{e:?}"),
+        _ => panic!("the slow request was served"),
+    }
+    let mut raw = writing.await.unwrap();
+    if let Some(answer) = raw.try_recv_json().await {
+        assert_ne!(answer["type"], "snapshot");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac78_an_answer_above_64_mib_is_too_large_for_the_caller() {
+    let a = device("Alice").await;
+    a.add_data("milk", "call plumber");
+    let endpoint = raw_endpoint(ALPN, None).await;
+    let peer = Id::new();
+    trust_key(&mut a.lock(), peer, raw_key(&endpoint), "Raw");
+    let before = a.state();
+
+    for bytes in [
+        ((64 * MIB + 1) as u32).to_be_bytes().to_vec(),
+        u32::MAX.to_be_bytes().to_vec(),
+        framed(&bomb(64 * MIB + 1)),
+    ] {
+        let serve = async {
+            let mut raw = Raw::accept(&endpoint).await;
+            raw.recv_json().await;
+            // The caller may close before it has everything.
+            let _ = within(raw.send.write_all(&bytes)).await;
+            raw.wait_closed().await;
+        };
+        let call = receive_at(&a, peer, Some(raw_socket(&endpoint)), all_merge());
+        let (_, result) = tokio::join!(serve, call);
+
+        let e = err_of(result);
+        assert!(matches!(e, NetError::MessageTooLarge { .. }), "{e:?}");
+    }
+    assert_eq!(a.state(), before);
 }
 
 /// IF-3 step 4: each error reason as the caller returns it.
@@ -338,11 +533,11 @@ async fn if3_error_answers_give_the_matching_net_error() {
         let serve = async {
             let mut raw = Raw::accept(&endpoint).await;
             let request = raw.recv_json().await;
-            assert_eq!(request["type"], "sync");
+            assert_eq!(request["type"], "receive");
             raw.send_json(&error_answer(reason)).await;
             raw.wait_closed().await;
         };
-        let call = sync_at(&a, peer, Some(raw_socket(&endpoint)), all_merge());
+        let call = receive_at(&a, peer, Some(raw_socket(&endpoint)), all_merge());
         let (_, result) = tokio::join!(serve, call);
         let e = err_of(result);
         let matched = match reason {
@@ -435,7 +630,7 @@ async fn ac_15_a_stalled_caller_does_not_delay_others() {
     raw.send_bytes(&[0]).await;
 
     let start = Instant::now();
-    sync(&b, &a).await;
+    receive(&b, &a).await;
 
     assert!(
         start.elapsed() < Duration::from_secs(5),
@@ -469,12 +664,12 @@ async fn ac_16_a_serving_side_that_stops_answering_times_out() {
     };
     let call = async {
         let start = Instant::now();
-        let result = sync_at(&a, peer, Some(raw_socket(&endpoint)), all_merge()).await;
+        let result = receive_at(&a, peer, Some(raw_socket(&endpoint)), all_merge()).await;
         (result, start.elapsed())
     };
     let ((_raw, request), (result, elapsed)) = tokio::join!(serve, call);
 
-    assert_eq!(request["type"], "sync");
+    assert_eq!(request["type"], "receive");
     let e = err_of(result);
     assert!(matches!(e, NetError::Timeout), "{e:?}");
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
@@ -502,7 +697,7 @@ async fn ac_17_a_peer_that_is_not_running_is_unreachable() {
     let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
 
     let start = Instant::now();
-    let result = sync_at(&a, peer, Some(silent.local_addr().unwrap()), all_merge()).await;
+    let result = receive_at(&a, peer, Some(silent.local_addr().unwrap()), all_merge()).await;
 
     let e = err_of(result);
     assert!(matches!(e, NetError::Unreachable), "{e:?}");
@@ -518,7 +713,7 @@ async fn ac_17_a_peer_that_is_not_running_is_unreachable() {
 async fn if1_without_an_address_an_unpaired_session_peer_is_unreachable() {
     let (a, b) = paired().await;
 
-    let result = sync_at(&b, a.device_id(), None, all_merge()).await;
+    let result = receive_at(&b, a.device_id(), None, all_merge()).await;
 
     let e = err_of(result);
     assert!(matches!(e, NetError::Unreachable), "{e:?}");
@@ -534,9 +729,11 @@ async fn if1_the_joiner_needs_no_address_after_pairing() {
         .unwrap_or_else(|e| panic!("join: {e:?}"));
     a.add_data("milk", "call plumber");
 
-    let report = sync_at(&b, a.device_id(), None, all_merge()).await;
+    let report = receive_at(&b, a.device_id(), None, all_merge()).await;
 
-    report.map(|_| ()).unwrap_or_else(|e| panic!("sync: {e:?}"));
+    report
+        .map(|_| ())
+        .unwrap_or_else(|e| panic!("receive: {e:?}"));
     assert_converged(&a, &b);
 }
 
@@ -545,7 +742,7 @@ async fn if1_an_unknown_peer_is_named_in_the_error() {
     let a = device("Alice").await;
     let stranger = Id::new();
 
-    let e = err_of(sync_at(&a, stranger, None, all_merge()).await);
+    let e = err_of(receive_at(&a, stranger, None, all_merge()).await);
 
     assert!(
         matches!(e, NetError::UnknownPeer(id) if id == stranger),
@@ -553,202 +750,71 @@ async fn if1_an_unknown_peer_is_named_in_the_error() {
     );
 }
 
-/// IF-3 step 1.
-#[tokio::test(flavor = "multi_thread")]
-async fn if3_a_device_without_the_alpn_is_an_incompatible_protocol() {
-    let a = device("Alice").await;
-    let old = raw_endpoint(b"orgzr/1", None).await;
-    let peer = Id::new();
-    trust_key(&mut a.lock(), peer, raw_key(&old), "Old");
-    let addr = raw_socket(&old);
-    let serving = tokio::spawn(async move {
-        while let Some(incoming) = old.accept().await {
-            let _ = incoming.await;
-        }
-    });
-
-    let e = err_of(sync_at(&a, peer, Some(addr), all_merge()).await);
-
-    assert!(matches!(e, NetError::IncompatibleProtocol), "{e:?}");
-    serving.abort();
-}
+// --- AC-79 and AC-80 ---
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ac_18_both_calling_at_once_succeed_and_converge() {
+async fn ac79_receiving_from_each_other_at_once_succeeds_and_converges() {
     let (a, b) = paired().await;
     for round in 0..3 {
         a.add_data(&format!("milk {round}"), &format!("call {round}"));
         b.add_data(&format!("bread {round}"), &format!("water {round}"));
 
-        let (from_a, from_b) = tokio::join!(try_sync(&a, &b), try_sync(&b, &a));
-        from_a
-            .map(|_| ())
+        let (on_a, on_b) = tokio::join!(try_receive(&a, &b), try_receive(&b, &a));
+        on_a.map(|_| ())
             .unwrap_or_else(|e| panic!("a, round {round}: {e:?}"));
-        from_b
-            .map(|_| ())
+        on_b.map(|_| ())
             .unwrap_or_else(|e| panic!("b, round {round}: {e:?}"));
 
-        if !converged(&a, &b) {
-            sync(&a, &b).await;
-        }
+        receive(&a, &b).await;
+        receive(&b, &a).await;
         assert_converged(&a, &b);
         assert_eq!(a.lock().shopz().list().unwrap().len(), 2 * (round + 1));
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ac_19_an_item_added_during_a_session_reaches_the_other_at_the_next_one() {
-    // B is first played by hand, then run as a node with the same key and database.
-    let dir = tempfile::tempdir().unwrap();
-    let key_file = dir.path().join("b.key");
-    let identity_b = Identity::load_or_create(&key_file).unwrap();
-    let secret: [u8; 32] = std::fs::read(&key_file).unwrap().try_into().unwrap();
-    let core_b = new_core("Bob");
-    let b_id = core_b.lock().unwrap().device_id();
+async fn ac80_an_item_added_while_waiting_for_the_answer_stays() {
     let a = device("Alice").await;
-    trust_key(&mut a.lock(), b_id, identity_b.public_key(), "Bob");
-    trust_key(&mut core_b.lock().unwrap(), a.device_id(), a.key, "Alice");
-    a.add_data("milk", "call plumber");
-    let by_hand = raw_endpoint(ALPN, Some(secret)).await;
-    let addr = raw_socket(&by_hand);
+    let endpoint = raw_endpoint(ALPN, None).await;
+    let mut theirs = Core::open_in_memory().unwrap();
+    add_data(&mut theirs, "bread", "water plants");
+    let peer = theirs.device_id();
+    trust_key(&mut a.lock(), peer, raw_key(&endpoint), "Raw");
+    let addr = raw_socket(&endpoint);
 
-    let (node, a_id) = (a.node.clone(), b_id);
+    let node = a.node.clone();
     let session = tokio::spawn(async move {
-        node.sync_with(a_id, Some(addr), &[], all_merge())
+        node.receive_from(peer, Some(addr), &[], all_merge())
             .await
             .map(|_| ())
     });
-    let mut raw = Raw::accept(&by_hand).await;
-    let request = raw.recv_json().await;
+    let mut raw = Raw::accept(&endpoint).await;
+    raw.recv_json().await;
 
-    // The whole request is received and not answered yet.
     a.lock().shopz().add(NewItem::new("eggs", None)).unwrap();
-    assert!(
-        !session.is_finished(),
-        "the add returns before the session ends"
-    );
+    assert!(!session.is_finished(), "the add returns before the end");
 
-    let theirs: Snapshot = serde_json::from_value(request["snapshot"].clone()).unwrap();
-    let ours = {
-        let mut core = core_b.lock().unwrap();
-        let plugs: Vec<&str> = theirs.plugs.iter().map(|p| p.id.as_str()).collect();
-        let mut ours = core.export(&plugs).unwrap();
-        ours.ack = Some(theirs.seq);
-        ours.strategies = theirs.strategies.clone();
-        core.merge(
-            &theirs,
-            &MergeOptions {
-                strategies: theirs.strategies.clone(),
-                acked_seq: Some(ours.seq),
-            },
-        )
-        .unwrap();
-        ours
-    };
-    raw.send_json(&json!({"type": "synced", "snapshot": ours}))
+    raw.send_json(&snapshot_answer(&theirs.export(&[]).unwrap()))
         .await;
     within(session)
         .await
         .unwrap()
-        .unwrap_or_else(|e| panic!("first session: {e:?}"));
-    within(by_hand.close()).await;
-
-    let names = |core: &mut orgzr_core::Core| {
-        let mut n: Vec<String> = core
-            .shopz()
-            .list()
-            .unwrap()
-            .into_iter()
-            .map(|i| i.name)
-            .collect();
-        n.sort();
-        n
-    };
-    assert_eq!(names(&mut core_b.lock().unwrap()), vec!["milk"]);
-    assert_eq!(
-        names(&mut a.lock()),
-        vec!["eggs", "milk"],
-        "kept on the caller"
-    );
-
-    let b = start(core_b, &identity_b, opts()).await;
-    sync(&a, &b).await;
-    assert_eq!(names(&mut b.lock()), vec!["eggs", "milk"]);
-    assert_converged(&a, &b);
+        .unwrap_or_else(|e| panic!("receive: {e:?}"));
+    assert_eq!(item_names(&mut a.lock()), ["bread", "eggs"]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn ac_20_the_caller_preferring_itself_wins_over_a_more_recent_edit() {
-    let (a, mut b) = paired().await;
-    let id = b.lock().taskz().add(NewTask::new("original")).unwrap().id;
-    sync(&a, &b).await;
-    synced_event(&mut b).await;
-    let edit = |title: &str| TaskPatch {
-        title: Some(title.to_string()),
-        ..Default::default()
-    };
-    a.lock()
-        .taskz()
-        .update(id, edit("from the caller"))
-        .unwrap();
-    // The other edit must carry a later timestamp.
-    std::thread::sleep(Duration::from_millis(5));
-    b.lock().taskz().update(id, edit("more recent")).unwrap();
+// --- AC-81 ---
 
-    let mut strategies = all_merge();
-    strategies.insert("taskz".to_string(), Strategy::Prefer(a.device_id()));
-    sync_at(&a, b.device_id(), Some(b.socket()), strategies)
-        .await
-        .map(|_| ())
-        .unwrap_or_else(|e| panic!("sync: {e:?}"));
-    synced_event(&mut b).await;
-
-    assert_eq!(titles(&mut a.lock()), vec!["from the caller"]);
-    assert_eq!(titles(&mut b.lock()), vec!["from the caller"]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn ac_41_a_trusted_request_slower_than_the_hello_timeout_is_served() {
-    let a = device_with(
-        "Alice",
-        Options {
-            hello_timeout: Duration::from_millis(300),
-            ..opts()
-        },
-    )
-    .await;
-    let (endpoint, core, snapshot) = trusted_raw(&a).await;
-    let request = sync_request(core.device_id(), &snapshot);
-    let body = gzip(&serde_json::to_vec(&request).unwrap());
-
-    let mut raw = Raw::connect(&endpoint, a.node.addr()).await;
-    let start = Instant::now();
-    raw.send_bytes(&(body.len() as u32).to_be_bytes()).await;
-    for piece in body.chunks(body.len().div_ceil(10)) {
-        // The slowness is what is tested.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        raw.send_bytes(piece).await;
-    }
-    assert!(start.elapsed() >= Duration::from_millis(900), "control");
-    let answer = raw.recv_json().await;
-    raw.close();
-
-    assert_eq!(answer["type"], "synced", "{answer}");
-    assert_eq!(a.lock().shopz().list().unwrap().len(), 1);
-}
-
-/// Alice, with an `idle_timeout` of 1.5 s and 2 MB of incompressible notes.
-async fn impatient_alice_with_2_mb() -> Device {
-    let a = device_with(
+/// Alice, with an `idle_timeout` of 1.5 s.
+async fn impatient_alice() -> Device {
+    device_with(
         "Alice",
         Options {
             idle_timeout: Duration::from_millis(1500),
             ..opts()
         },
     )
-    .await;
-    add_random_notes(&mut a.lock(), 200);
-    a
+    .await
 }
 
 /// The transfer is only a test of a slow link if the data did cross it.
@@ -758,125 +824,119 @@ fn assert_crossed(bytes: &AtomicUsize) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ac_42_a_slow_link_carries_a_large_request() {
-    let a = impatient_alice_with_2_mb().await;
+async fn ac81_a_slow_link_carries_a_large_reception() {
+    let a = impatient_alice().await;
     let endpoint = raw_endpoint_v6().await;
     let link = slow_link(raw_socket(&endpoint));
-    let peer = Id::new();
+    let mut theirs = Core::open_in_memory().unwrap();
+    add_random_notes(&mut theirs, 200);
+    let peer = theirs.device_id();
     trust_key(&mut a.lock(), peer, raw_key(&endpoint), "Raw");
-    let mut theirs = orgzr_core::Core::open_in_memory().unwrap();
+    let answer = snapshot_answer(&theirs.export(&[]).unwrap());
 
     let serve = async {
         let mut raw = Raw::accept(&endpoint).await;
-        let request = raw.recv_json().await;
-        let sent: Snapshot = serde_json::from_value(request["snapshot"].clone()).unwrap();
-        let mut snapshot = theirs.export(&[]).unwrap();
-        snapshot.device_id = peer;
-        snapshot.ack = Some(sent.seq);
-        snapshot.strategies = all_merge();
-        raw.send_json(&json!({"type": "synced", "snapshot": snapshot}))
-            .await;
+        raw.recv_json().await;
+        raw.send_json(&answer).await;
         raw.wait_closed().await;
-        sent
     };
-    let call = sync_at(&a, peer, Some(link.addr), all_merge());
-    let (sent, result) = tokio::join!(serve, call);
+    let call = receive_at(&a, peer, Some(link.addr), all_merge());
+    let (_, result) = tokio::join!(serve, call);
 
-    result.map(|_| ()).unwrap_or_else(|e| panic!("sync: {e:?}"));
-    theirs
-        .merge(
-            &sent,
-            &MergeOptions {
-                strategies: all_merge(),
-                acked_seq: None,
-            },
-        )
-        .unwrap();
-    assert_eq!(theirs.taskz().list().unwrap().len(), 200);
-    assert_crossed(&link.to_server);
+    result
+        .map(|_| ())
+        .unwrap_or_else(|e| panic!("receive: {e:?}"));
+    assert_eq!(a.lock().taskz().list().unwrap().len(), 200);
+    assert_crossed(&link.to_caller);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ac_42_a_slow_link_carries_a_large_answer() {
-    let mut a = impatient_alice_with_2_mb().await;
+async fn ac81_a_slow_link_carries_a_large_answer_of_the_serving_side() {
+    let mut a = impatient_alice().await;
+    add_random_notes(&mut a.lock(), 200);
     let endpoint = raw_endpoint_v6().await;
     let link = slow_link(a.socket());
-    let mut theirs = orgzr_core::Core::open_in_memory().unwrap();
-    trust_key(&mut a.lock(), theirs.device_id(), raw_key(&endpoint), "Raw");
-    let mut snapshot = theirs.export(&[]).unwrap();
-    snapshot.strategies = all_merge();
+    let core = Core::open_in_memory().unwrap();
+    trust_key(&mut a.lock(), core.device_id(), raw_key(&endpoint), "Raw");
 
     let through_link = EndpointAddr::new(a.node.addr().id).with_ip_addr(link.addr);
     let mut raw = Raw::connect(&endpoint, through_link).await;
-    raw.send_json(&sync_request(theirs.device_id(), &snapshot))
-        .await;
+    raw.send_json(&receive_request(core.device_id(), &[])).await;
     let answer = raw.recv_json().await;
     raw.close();
 
     let sent: Snapshot = serde_json::from_value(answer["snapshot"].clone()).unwrap();
-    theirs
-        .merge(
-            &sent,
-            &MergeOptions {
-                strategies: all_merge(),
-                acked_seq: None,
-            },
-        )
-        .unwrap();
-    assert_eq!(theirs.taskz().list().unwrap().len(), 200);
-    synced_event(&mut a).await;
+    let tasks: usize = sent
+        .plugs
+        .iter()
+        .flat_map(|p| &p.tables)
+        .filter(|t| t.name == "task")
+        .map(|t| t.rows.len())
+        .sum();
+    assert_eq!(tasks, 200);
+    sent_event(&mut a).await;
     assert_crossed(&link.to_caller);
 }
 
-/// The report of the `Synced` event, which must arrive within `limit`.
-async fn synced_within(a: &mut Device, limit: Duration) -> SessionReport {
+// --- AC-82 ---
+
+/// The `Sent` or `Changed` event, which must arrive within `limit`.
+async fn reported_within(a: &mut Device, kind: &str, limit: Duration) -> TrustedPeer {
     tokio::time::timeout(limit, async {
         loop {
-            if let Event::Synced(report) = a.event().await {
-                return report;
+            match a.event().await {
+                Event::Sent(peer) if kind == "receive" => return peer,
+                Event::Changed(peer) if kind == "changed" => return peer,
+                _ => {}
             }
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("no Synced event within {limit:?}"))
+    .unwrap_or_else(|_| panic!("no event for {kind} within {limit:?}"))
+}
+
+fn request_of(kind: &str, device_id: Id) -> Value {
+    match kind {
+        "receive" => receive_request(device_id, &[]),
+        _ => changed_request(device_id),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ac_43_a_sync_whose_answer_is_refused_is_still_reported() {
-    let mut a = device("Alice").await;
-    let (endpoint, core, snapshot) = trusted_raw(&a).await;
-    let body = framed(&gzip(
-        &serde_json::to_vec(&sync_request(core.device_id(), &snapshot)).unwrap(),
-    ));
-    let (start, last) = body.split_at(body.len() - 1);
+async fn ac82_a_request_whose_answer_is_refused_is_still_reported() {
+    for kind in ["receive", "changed"] {
+        let mut a = device("Alice").await;
+        let (endpoint, core) = trusted_raw(&a).await;
+        let request = request_of(kind, core.device_id());
+        let body = framed(&gzip(&serde_json::to_vec(&request).unwrap()));
+        let (start, last) = body.split_at(body.len() - 1);
 
-    let mut raw = Raw::connect(&endpoint, a.node.addr()).await;
-    raw.send_bytes(start).await;
-    raw.recv.stop(0u32.into()).expect("refuse the answer");
-    // The refusal must be there before the request is whole.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    raw.send_bytes(last).await;
+        let mut raw = Raw::connect(&endpoint, a.node.addr()).await;
+        raw.send_bytes(start).await;
+        raw.recv.stop(0u32.into()).expect("refuse the answer");
+        // The refusal must be there before the request is whole.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        raw.send_bytes(last).await;
 
-    let report = synced_within(&mut a, Duration::from_secs(5)).await;
-    assert_eq!(report.peer.public_key, raw_key(&endpoint));
-    assert_eq!(a.lock().shopz().list().unwrap().len(), 1);
-    raw.close();
+        let peer = reported_within(&mut a, kind, Duration::from_secs(1)).await;
+        assert_eq!(peer.public_key, raw_key(&endpoint), "{kind}");
+        raw.close();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ac_43_a_sync_is_reported_while_the_caller_stays_connected() {
-    let mut a = device("Alice").await;
-    let (endpoint, core, snapshot) = trusted_raw(&a).await;
+async fn ac82_a_request_is_reported_while_the_caller_stays_connected() {
+    for kind in ["receive", "changed"] {
+        let mut a = device("Alice").await;
+        let (endpoint, core) = trusted_raw(&a).await;
 
-    let mut raw = Raw::connect(&endpoint, a.node.addr()).await;
-    raw.send_json(&sync_request(core.device_id(), &snapshot))
-        .await;
-    let report = synced_within(&mut a, Duration::from_secs(1)).await;
+        let mut raw = Raw::connect(&endpoint, a.node.addr()).await;
+        raw.send_json(&request_of(kind, core.device_id())).await;
 
-    assert_eq!(report.peer.public_key, raw_key(&endpoint));
-    assert_eq!(a.lock().shopz().list().unwrap().len(), 1);
-    assert_eq!(raw.recv_json().await["type"], "synced");
-    raw.close();
+        let peer = reported_within(&mut a, kind, Duration::from_secs(1)).await;
+        assert_eq!(peer.public_key, raw_key(&endpoint), "{kind}");
+        raw.close();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -898,57 +958,87 @@ async fn ac_44_a_stranger_gets_one_stream_only() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn ac_45_a_caller_with_another_snapshot_format_is_a_protocol_error() {
-    let mut a = device("Alice").await;
-    a.add_data("milk", "call plumber");
-    let (endpoint, core, snapshot) = trusted_raw(&a).await;
-    let before = a.state();
-    let mut request = sync_request(core.device_id(), &snapshot);
-    assert_eq!(request["snapshot"]["format"], 1, "control");
-    request["snapshot"]["format"] = json!(2);
+// --- AC-83 ---
 
-    let answer = raw_call(&endpoint, a.node.addr(), &request).await;
-
-    assert_eq!(answer, error_answer("protocol"));
-    let e = a.failure().await;
-    assert!(matches!(e, NetError::Protocol(_)), "{e:?}");
-    assert_eq!(a.state(), before);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn ac_45_a_serving_side_with_another_snapshot_format_is_a_protocol_error() {
+/// `a` receives from a peer played by hand, whose answer `spoil` has altered.
+async fn receive_altered(spoil: impl FnOnce(&mut Value)) {
     let a = device("Alice").await;
     a.add_data("milk", "call plumber");
     let endpoint = raw_endpoint(ALPN, None).await;
-    let mut core = orgzr_core::Core::open_in_memory().unwrap();
+    let mut core = Core::open_in_memory().unwrap();
     add_data(&mut core, "bread", "water plants");
-    trust_key(&mut a.lock(), core.device_id(), raw_key(&endpoint), "Raw");
+    let peer = core.device_id();
+    trust_key(&mut a.lock(), peer, raw_key(&endpoint), "Raw");
     let before = a.state();
+    let mut answer = snapshot_answer(&core.export(&[]).unwrap());
+    assert_eq!(answer["snapshot"]["format"], 2, "control");
+    spoil(&mut answer);
 
     let serve = async {
         let mut raw = Raw::accept(&endpoint).await;
-        let request = raw.recv_json().await;
-        let mut snapshot = core.export(&[]).unwrap();
-        snapshot.ack = request["snapshot"]["seq"].as_i64().map(|s| s as _);
-        snapshot.strategies = all_merge();
-        let mut answer = json!({"type": "synced", "snapshot": snapshot});
-        assert_eq!(answer["snapshot"]["format"], 1, "control");
-        answer["snapshot"]["format"] = json!(2);
+        raw.recv_json().await;
         raw.send_json(&answer).await;
         raw.wait_closed().await;
     };
-    let call = sync_at(
-        &a,
-        core.device_id(),
-        Some(raw_socket(&endpoint)),
-        all_merge(),
-    );
+    let call = receive_at(&a, peer, Some(raw_socket(&endpoint)), all_merge());
     let (_, result) = tokio::join!(serve, call);
 
     let e = err_of(result);
     assert!(matches!(e, NetError::Protocol(_)), "{e:?}");
     assert_eq!(a.state(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac83_an_answer_of_an_older_format_is_a_protocol_error() {
+    receive_altered(|answer| answer["snapshot"]["format"] = json!(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac83_an_answer_of_a_newer_format_is_a_protocol_error() {
+    receive_altered(|answer| answer["snapshot"]["format"] = json!(3)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac83_an_answer_with_the_snapshot_of_another_device_is_a_protocol_error() {
+    receive_altered(|answer| answer["snapshot"]["device_id"] = json!(Id::new().to_string())).await;
+}
+
+// --- AC-84 ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac84_a_caller_that_speaks_version_2_only_cannot_connect() {
+    let a = device("Alice").await;
+    let old = raw_endpoint(b"orgzr/2", None).await;
+
+    let refused = within(old.connect(a.node.addr(), b"orgzr/2")).await;
+
+    assert!(refused.is_err(), "version 2 was accepted");
+    // Control: this version is accepted from the same endpoint.
+    within(old.connect(a.node.addr(), b"orgzr/3"))
+        .await
+        .expect("orgzr/3");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac84_calling_a_device_of_an_older_version_is_an_incompatible_protocol() {
+    for alpn in [&b"orgzr/1"[..], b"orgzr/2"] {
+        let a = device("Alice").await;
+        let old = raw_endpoint(alpn, None).await;
+        let peer = Id::new();
+        trust_key(&mut a.lock(), peer, raw_key(&old), "Old");
+        let addr = raw_socket(&old);
+        let serving = tokio::spawn(async move {
+            while let Some(incoming) = old.accept().await {
+                let _ = incoming.await;
+            }
+        });
+
+        let e = err_of(receive_at(&a, peer, Some(addr), all_merge()).await);
+        assert!(matches!(e, NetError::IncompatibleProtocol), "{e:?}");
+        let e = err_of(within(a.node.announce(peer, Some(addr))).await);
+        assert!(matches!(e, NetError::IncompatibleProtocol), "{e:?}");
+        serving.abort();
+    }
 }
 
 /// IF-1: `close` lets a session that is answering finish. The answer is larger than the caller's
@@ -957,11 +1047,10 @@ async fn ac_45_a_serving_side_with_another_snapshot_format_is_a_protocol_error()
 async fn if1_close_lets_an_answer_being_sent_finish() {
     let mut a = device("Alice").await;
     add_random_notes(&mut a.lock(), 300);
-    let (endpoint, core, snapshot) = trusted_raw(&a).await;
+    let (endpoint, core) = trusted_raw(&a).await;
     let mut raw = Raw::connect(&endpoint, a.node.addr()).await;
-    raw.send_json(&sync_request(core.device_id(), &snapshot))
-        .await;
-    synced_within(&mut a, LIMIT).await;
+    raw.send_json(&receive_request(core.device_id(), &[])).await;
+    reported_within(&mut a, "receive", LIMIT).await;
 
     let node = a.node.clone();
     let closing = tokio::spawn(async move { node.close().await });
@@ -971,7 +1060,7 @@ async fn if1_close_lets_an_answer_being_sent_finish() {
     let answer = raw.recv_json().await;
     raw.close();
 
-    assert_eq!(answer["type"], "synced");
+    assert_eq!(answer["type"], "snapshot");
     within(closing).await.unwrap();
 }
 
@@ -993,10 +1082,9 @@ async fn assert_refused_and_dropped(a: &Device, request: &Value, reason: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn test_ac53_a_stranger_refused_a_sync_is_dropped() {
+async fn test_ac53_a_stranger_refused_a_reception_is_dropped() {
     let a = device("Alice").await;
-    let core = orgzr_core::Core::open_in_memory().unwrap();
-    let request = sync_request(core.device_id(), &core.export(&[]).unwrap());
+    let request = receive_request(Id::new(), &[]);
     assert_refused_and_dropped(&a, &request, "untrusted").await;
 }
 
@@ -1023,51 +1111,15 @@ async fn test_ac53_a_stranger_announcing_too_large_a_message_is_dropped() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ac53_a_served_trusted_peer_is_not_dropped_that_fast() {
     let a = device("Alice").await;
-    let (endpoint, core, snapshot) = trusted_raw(&a).await;
+    let (endpoint, core) = trusted_raw(&a).await;
     let mut raw = Raw::connect(&endpoint, a.node.addr()).await;
-    raw.send_json(&sync_request(core.device_id(), &snapshot))
-        .await;
-    assert_eq!(raw.recv_json().await["type"], "synced");
+    raw.send_json(&receive_request(core.device_id(), &[])).await;
+    assert_eq!(raw.recv_json().await["type"], "snapshot");
 
     let closed = tokio::time::timeout(Duration::from_millis(2500), raw.conn.closed()).await;
 
     assert!(closed.is_err(), "dropped: {closed:?}");
     raw.close();
-}
-
-/// IF-3 step 7, seen from the caller: the answer must be the snapshot of the dialled device.
-#[tokio::test(flavor = "multi_thread")]
-async fn if3_an_answer_with_the_snapshot_of_another_device_is_a_protocol_error() {
-    let a = device("Alice").await;
-    a.add_data("milk", "call plumber");
-    let endpoint = raw_endpoint(ALPN, None).await;
-    let mut core = orgzr_core::Core::open_in_memory().unwrap();
-    add_data(&mut core, "bread", "water plants");
-    trust_key(&mut a.lock(), core.device_id(), raw_key(&endpoint), "Raw");
-    let before = a.state();
-
-    let serve = async {
-        let mut raw = Raw::accept(&endpoint).await;
-        let request = raw.recv_json().await;
-        let mut snapshot = core.export(&[]).unwrap();
-        snapshot.device_id = Id::new();
-        snapshot.ack = request["snapshot"]["seq"].as_i64();
-        snapshot.strategies = all_merge();
-        raw.send_json(&json!({"type": "synced", "snapshot": snapshot}))
-            .await;
-        raw.wait_closed().await;
-    };
-    let call = sync_at(
-        &a,
-        core.device_id(),
-        Some(raw_socket(&endpoint)),
-        all_merge(),
-    );
-    let (_, result) = tokio::join!(serve, call);
-
-    let e = err_of(result);
-    assert!(matches!(e, NetError::Protocol(_)), "{e:?}");
-    assert_eq!(a.state(), before);
 }
 
 /// Only a missing ALPN means another version: any other close at the handshake is `Unreachable`.
@@ -1087,7 +1139,7 @@ async fn if1_a_connection_refused_at_the_handshake_is_unreachable() {
         }
     });
 
-    let e = err_of(sync_at(&a, peer, Some(addr), all_merge()).await);
+    let e = err_of(receive_at(&a, peer, Some(addr), all_merge()).await);
 
     assert!(matches!(e, NetError::Unreachable), "{e:?}");
     assert!(
@@ -1108,7 +1160,7 @@ async fn if3_a_serving_side_whose_database_fails_answers_internal() {
         .execute_batch("DROP TABLE shopping_item")
         .unwrap();
 
-    let e = err_of(try_sync(&b, &a).await);
+    let e = err_of(try_receive(&b, &a).await);
 
     assert!(matches!(e, NetError::Remote(_)), "{e:?}");
     let e = a.failure().await;

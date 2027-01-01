@@ -1,4 +1,5 @@
-// spec: docs/specs/desktop-and-camera.md
+// spec: docs/specs/receive-sync.md
+// Also: docs/specs/desktop-and-camera.md.
 // Acceptance tests of the keyboard shortcuts (IF-11, `shortcut` from ui/logic.js), of sync without a
 // paired device (`createApp` with a fake `invoke`) and of the build files. Run with `node --test`.
 import assert from "node:assert/strict";
@@ -79,6 +80,7 @@ async function unpaired() {
     device: { name: "Alice", sync_error: null },
     invite_start: { svg: "<svg></svg>", text: "orgzr1:abc", expires_at: 1_700_000_300_000 },
     invite_cancel: null,
+    settings: { auto_sync: false, sidebar_labels: false },
   };
   const invoked = [];
   const started = createApp({
@@ -95,7 +97,7 @@ async function unpaired() {
   return { app: started, invoked };
 }
 
-for (const screen of ["devices", "invite", "join"]) {
+for (const screen of ["devices", "invite", "join", "settings"]) {
   test(`test_ac65_sync_without_a_paired_device_stays_on_${screen}`, async () => {
     const run = await unpaired();
     await run.app.open(screen);
@@ -155,4 +157,27 @@ test("test_ac64_no_crate_depends_on_the_barcode_scanner_plugin", () => {
     /^[^#\n]*tauri-plugin-barcode-scanner/m.test(read(path, root)),
   );
   assert.deepEqual(depending, []);
+});
+
+test("test_ac103_every_sidebar_button_is_an_icon_or_the_sync_dot", () => {
+  const html = read("ui/index.html").replace(/<!--[\s\S]*?-->/g, "");
+  const sidebar = html.match(/<nav\s[^>]*id="sidebar"[^>]*>([\s\S]*?)<\/nav>/)?.[1];
+  assert.ok(sidebar, "no nav#sidebar");
+  const buttons = [...sidebar.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g)].map(
+    ([, attributes, content]) => ({ attributes, content }),
+  );
+  const sync = buttons.filter(({ attributes }) => /class="[^"]*\bsync\b/.test(attributes));
+  assert.equal(sync.length, 1, "one sync button");
+  assert.match(sync[0].content, /class="[^"]*\bdot\b/);
+  const others = buttons.filter((button) => button !== sync[0]);
+  assert.deepEqual(
+    others.map(({ attributes }) => attributes.match(/data-open="([^"]*)"/)?.[1]),
+    ["list", "devices", "settings"],
+  );
+  for (const { attributes, content } of others) {
+    assert.match(content, /<svg[\s>]/, attributes);
+    assert.match(attributes, /data-i18n-aria-label="/, attributes);
+  }
+  // The label of the sync button is its state, which only the script knows.
+  assert.match(read("ui/app.js"), /aria-label|ariaLabel/);
 });
