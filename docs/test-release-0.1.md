@@ -3,6 +3,8 @@
 Untested so far: anything below. The automatic tests cover the rest, on one machine without internet.
 Tried on an Android emulator only: installing over an older version, the keyboard, the back button, refusing the
 camera, scanning the code of the `orgzr` command on the Mac through a simulated camera, and syncing both ways with it.
+0.1.2, between two emulators and with the `orgzr` command: pairing exchanges nothing, receiving by hand, a deletion
+named, Automatique, the setting after a restart, coming back from the home screen.
 
 Ids refer to `docs/specs/release-0.1.md`, `docs/specs/desktop-and-camera.md` (OT-9, OT-10) and
 `docs/specs/receive-sync.md` (OT-11 to OT-13).
@@ -12,6 +14,8 @@ Ids refer to `docs/specs/release-0.1.md`, `docs/specs/desktop-and-camera.md` (OT
 1. Build: `./scripts/release.sh`. The files are in `dist/`.
 2. Mac: open the `.dmg`, drag orgzr to Applications, open it.
    macOS may ask for access to the local network. Accept: without it, sync goes through a relay and is slower.
+   If a firewall filters outgoing connections by program (LuLu, Little Snitch), allow orgzr: otherwise the other devices
+   cannot be reached.
 3. Phone: allow USB debugging, plug it in, then `adb install -r dist/orgzr-0.1.2.apk`.
    Without a cable: copy the `.apk` to the phone and open it; Android asks to allow the installation.
 
