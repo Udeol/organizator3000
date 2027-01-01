@@ -226,6 +226,17 @@ dialog button { margin-right: 16px; }
 
   #add { order: 0; padding-bottom: 8px; }
 
+  /* The actions follow the content, on its left edge: no thumb to reach at the bottom. */
+  main { flex: 0 1 auto; }
+
+  main.centred { align-items: flex-start; }
+
+  footer { align-items: flex-start; }
+
+  footer button, main.centred button { padding: 0; }
+
+  dialog { max-width: 480px; }
+
   /* The whole code stays in the smallest window. */
   #qr { width: min(100%, 360px, 100vh - 230px); }
 }

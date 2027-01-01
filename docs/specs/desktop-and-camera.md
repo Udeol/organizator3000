@@ -80,6 +80,7 @@ columns. Below either, the phone layout is unchanged.
   appareil belong to Appareils.
 - Content, 640 px wide at most. Its header keeps the title; its own navigation and dot are hidden.
 - Courses: the add field is under the title, above the list, and has the focus when the screen opens.
+- The actions of a screen follow its content, on the same left edge; the confirmation is 480 px wide at most.
 - `×` of an item shows when the pointer is on the line or the focus is in it, only with a mouse or trackpad
   (`@media (hover: hover)`).
 

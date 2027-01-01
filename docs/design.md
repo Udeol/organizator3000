@@ -61,4 +61,6 @@ app.
   stays on the dot and the main action.
 - The content is 640 px wide at most, next to the sidebar, not centred: the list stays where the eye left it.
 - The add field is above the list, and ready to type.
+- Everything starts on the left edge of the content, the actions right under what they act on: nothing is centred, and
+  nothing is kept at the bottom for a thumb.
 - What only the mouse needs (`×`) shows on the line under the pointer.
