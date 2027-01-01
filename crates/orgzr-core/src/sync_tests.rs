@@ -696,7 +696,7 @@ fn task_clock(core: &Core, id: Id, column: &str) -> Clock {
 
 #[test]
 fn a_row_kept_alive_is_written_again_after_the_deletion() {
-    let (mut a, mut b, id) = shared_task();
+    let (mut b, mut a, id) = shared_task();
     rename(&mut a, id, "edited");
     tick();
     b.taskz().remove(id).unwrap();
@@ -705,7 +705,8 @@ fn a_row_kept_alive_is_written_again_after_the_deletion() {
     let report = receive(&mut a, &b);
 
     let kept = task_clock(&a, id, "deleted");
-    assert_eq!((kept.ts, kept.device), (deletion.ts + 1, a.device_id()));
+    // The device of the write taken: B, which created the row.
+    assert_eq!((kept.ts, kept.device), (deletion.ts + 1, b.device_id()));
     assert_eq!(kept.origin, None);
     assert_eq!(total(&report).resurrected, 1);
     // Nothing changed for A's user.
@@ -728,8 +729,10 @@ fn the_merge_of_a_preferred_value_outdates_the_other_write() {
     let options = MergeOptions {
         strategies: all(Strategy::Prefer(a.device_id())),
     };
-    a.merge(&snapshot, &options).unwrap();
+    let report = a.merge(&snapshot, &options).unwrap();
 
+    // Written again here, but nothing was taken from the peer.
+    assert_eq!(total(&report).updated, 0);
     let kept = task_clock(&a, id, "title");
     assert_eq!((kept.ts, kept.device), (newer.ts + 1, a.device_id()));
 }
@@ -794,4 +797,93 @@ fn a_mirrored_value_keeps_the_clock_of_the_reference() {
 
     let copied = task_clock(&b, id, "title");
     assert_eq!((copied.ts, copied.device), (reference.ts, reference.device));
+}
+
+#[test]
+fn a_value_received_from_a_peer_is_not_its_change_when_it_comes_back() {
+    let (mut a, mut b, id) = shared_task();
+    rename(&mut b, id, "first");
+    let taken = receive(&mut a, &b);
+    assert_eq!(total(&taken).updated, 1);
+    assert_eq!(total(&taken).conflicts, 0);
+    tick();
+    rename(&mut b, id, "second");
+
+    assert_eq!(total(&receive(&mut b, &a)).conflicts, 0);
+}
+
+#[test]
+fn a_mirror_takes_the_deletion_of_a_row_edited_here() {
+    let (mut a, mut b, id) = shared_task();
+    b.taskz().remove(id).unwrap();
+    tick();
+    rename(&mut a, id, "edited");
+    let snapshot = b.export(&[]).unwrap();
+    let options = MergeOptions {
+        strategies: all(Strategy::Mirror(b.device_id())),
+    };
+
+    let report = a.merge(&snapshot, &options).unwrap();
+
+    assert_eq!(titles(&mut a), Vec::<String>::new());
+    assert_eq!(total(&report).resurrected, 0);
+}
+
+#[test]
+fn a_mirror_does_not_remove_again_a_row_already_removed() {
+    let (a, mut b) = pair();
+    let id = b.taskz().add(NewTask::new("mine")).unwrap().id;
+    b.taskz().remove(id).unwrap();
+    let snapshot = a.export(&[]).unwrap();
+    let options = MergeOptions {
+        strategies: all(Strategy::Mirror(a.device_id())),
+    };
+
+    let report = b.merge(&snapshot, &options).unwrap();
+
+    assert_eq!(total(&report).removed, 0);
+    assert!(report.plugs.iter().all(|p| p.changes.is_empty()));
+}
+
+#[test]
+fn a_row_with_a_missing_value_is_refused() {
+    let (a, mut b, _) = shared_task();
+    for clocks_too in [false, true] {
+        let mut snapshot = a.export(&[]).unwrap();
+        let row = &mut snapshot.plugs[2].tables[0].rows[0];
+        if clocks_too {
+            row.clocks.pop();
+        } else {
+            row.values.pop();
+        }
+        let options = MergeOptions {
+            strategies: all(Strategy::Merge),
+        };
+        let refused = b.merge(&snapshot, &options);
+        assert!(matches!(refused, Err(CoreError::Snapshot(_))));
+    }
+}
+
+#[test]
+fn received_at_is_the_time_of_the_last_merge() {
+    let (mut a, b) = pair();
+    assert_eq!(a.received_at(b.device_id()).unwrap(), None);
+    let before = orgzr_kit::now_ms();
+
+    receive(&mut a, &b);
+
+    let at = a.received_at(b.device_id()).unwrap().unwrap();
+    assert!((before..=orgzr_kit::now_ms()).contains(&at), "{at}");
+}
+
+#[test]
+fn settings_are_kept_apart() {
+    let mut a = Core::open_in_memory().unwrap();
+    assert_eq!(a.setting("one").unwrap(), None);
+    a.set_setting("one", "1").unwrap();
+    a.set_setting("two", "2").unwrap();
+    a.set_setting("one", "3").unwrap();
+
+    assert_eq!(a.setting("one").unwrap().as_deref(), Some("3"));
+    assert_eq!(a.setting("two").unwrap().as_deref(), Some("2"));
 }

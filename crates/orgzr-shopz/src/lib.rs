@@ -326,6 +326,19 @@ mod tests {
     }
 
     #[test]
+    fn the_name_of_a_removed_item_is_still_known() {
+        let (mut conn, device) = db();
+        let mut shop = Shopz::new(PlugCtx::new(&mut conn, device));
+        let id = shop.add(item("carrots", None)).unwrap().id;
+        shop.remove(id).unwrap();
+        assert_eq!(shop.name(id).unwrap(), "carrots");
+        assert!(matches!(
+            shop.name(Id::new()),
+            Err(ShopzError::ItemNotFound(_))
+        ));
+    }
+
+    #[test]
     fn import_skips_unchecked_duplicates_only() {
         let (mut conn, device) = db();
         let mut shop = Shopz::new(PlugCtx::new(&mut conn, device));

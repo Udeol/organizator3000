@@ -197,3 +197,25 @@ fn merge(
 fn unexpected() -> NetError {
     NetError::Protocol("unexpected answer".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use orgzr_core::shopz::NewItem;
+
+    use super::*;
+
+    #[test]
+    fn strategies_for_plugs_that_were_not_received_are_ignored() {
+        let mut ours = Core::open_in_memory().unwrap();
+        let mut theirs = Core::open_in_memory().unwrap();
+        theirs.shopz().add(NewItem::new("milk", None)).unwrap();
+        let snapshot = theirs.export(&["shopz"]).unwrap();
+        let every = theirs.export(&[]).unwrap().plugs;
+        let strategies = every.into_iter().map(|p| (p.id, Strategy::Merge));
+
+        let report = merge(&mut ours, &snapshot, strategies.collect()).unwrap();
+
+        assert_eq!(report.plugs.len(), 1);
+        assert_eq!(report.plugs[0].inserted, 1);
+    }
+}
