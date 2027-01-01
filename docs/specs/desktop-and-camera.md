@@ -5,6 +5,8 @@ during the night, to validate (D-10 to D-17)
 
 Follows `docs/specs/release-0.1.md`. Ids continue its numbering, so that a number means one criterion in the code.
 
+Amended by `receive-sync.md` (0.1.2): the sidebar has icons, and a Réglages screen joins it.
+
 ## Goal
 
 1. On a computer, orgzr looks like a computer app: a sidebar and a wide window, not a phone screen.
