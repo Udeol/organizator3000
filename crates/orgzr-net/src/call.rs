@@ -1,4 +1,4 @@
-//! The calling side: join an invite, or sync with a paired device.
+//! The calling side: join an invite, receive from a paired device, or announce to it.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -8,10 +8,12 @@ use iroh::endpoint::{
 };
 use iroh::{EndpointAddr, PublicKey};
 use orgzr_core::kit::Id;
-use orgzr_core::{MergeOptions, Strategy, TrustedPeer, valid_device_name};
+use orgzr_core::{
+    Core, MergeOptions, MergeReport, Snapshot, Strategy, TrustedPeer, sync, valid_device_name,
+};
 
-use crate::node::{blocking, check_format, lock, merge, sent_name};
-use crate::wire::{self, ALPN, Answer, PEER_LIMIT, Request, STRANGER_LIMIT};
+use crate::node::{lock, sent_name};
+use crate::wire::{self, ALPN, Answer, PEER_LIMIT, Request, SMALL_LIMIT};
 use crate::{Invite, NetError, Node, Reach, SessionReport};
 
 /// The TLS alert `no_application_protocol`: the other side does not speak our ALPN.
@@ -34,7 +36,7 @@ impl Node {
             device_id: own_id,
             name,
         })?;
-        match self.exchange(&conn, &request, STRANGER_LIMIT).await? {
+        match self.exchange(&conn, &request, SMALL_LIMIT).await? {
             // A copy of this database: the two could not tell their edits apart.
             Answer::Paired { device_id, .. } if device_id == own_id => {
                 Err(NetError::Protocol("the other device has our own id".into()))
@@ -48,66 +50,68 @@ impl Node {
                 self.shared.trust(device_id, name, key, address).await
             }
             Answer::Error { reason } => Err(reason.into_error(request.len())),
-            Answer::Synced { .. } => Err(unexpected()),
+            _ => Err(unexpected()),
         }
     }
 
-    /// `plugs` empty means all plugs. `addr` is for `Reach::Loopback`, which looks nothing up:
-    /// without it, the node uses the address of a device it paired with since it started.
-    pub async fn sync_with(
+    /// Brings the peer's changes here; nothing changes on the peer, and the strategies apply
+    /// to this device only. `plugs` empty means all plugs. `addr` is for `Reach::Loopback`,
+    /// which looks nothing up: without it, the node uses the address of a device it paired
+    /// with since it started.
+    pub async fn receive_from(
         &self,
         peer: Id,
         addr: Option<SocketAddr>,
         plugs: &[&str],
         strategies: BTreeMap<String, Strategy>,
     ) -> Result<SessionReport, NetError> {
-        let peer = self
+        let plugs: Vec<String> = plugs.iter().map(|p| p.to_string()).collect();
+        let request = |device_id| Request::Receive { device_id, plugs };
+        let (peer, answer) = self.call(peer, addr, request, PEER_LIMIT).await?;
+        let theirs = match answer {
+            Answer::Snapshot { snapshot } if snapshot.device_id == peer.device_id => snapshot,
+            _ => return Err(unexpected()),
+        };
+        let merge = self
+            .shared
+            .with_core(move |core| merge(core, &theirs, strategies))
+            .await?;
+        Ok(SessionReport { peer, merge })
+    }
+
+    /// Tells the peer that there is something new to receive here. Carries no data.
+    pub async fn announce(&self, peer: Id, addr: Option<SocketAddr>) -> Result<(), NetError> {
+        let request = |device_id| Request::Changed { device_id };
+        match self.call(peer, addr, request, SMALL_LIMIT).await?.1 {
+            Answer::Noted => Ok(()),
+            _ => Err(unexpected()),
+        }
+    }
+
+    /// One request to a paired device and its answer; a refusal is returned as the error.
+    async fn call(
+        &self,
+        peer: Id,
+        addr: Option<SocketAddr>,
+        request: impl FnOnce(Id) -> Request,
+        limit: usize,
+    ) -> Result<(TrustedPeer, Answer), NetError> {
+        let (peer, own_id) = self
             .shared
             .with_core(move |core| {
                 let found = core
                     .trusted_peers()?
                     .into_iter()
                     .find(|p| p.device_id == peer);
-                found.ok_or(NetError::UnknownPeer(peer))
+                Ok((found.ok_or(NetError::UnknownPeer(peer))?, core.device_id()))
             })
             .await?;
         let conn = self.connect(self.address_of(&peer, addr)?).await?;
-        let plugs: Vec<String> = plugs.iter().map(|p| p.to_string()).collect();
-        let proposed = strategies.clone();
-        let (device_id, snapshot) = self
-            .shared
-            .with_core(move |core| {
-                let plugs: Vec<&str> = plugs.iter().map(String::as_str).collect();
-                let mut snapshot = core.export(&plugs)?;
-                snapshot.strategies = proposed;
-                Ok((core.device_id(), snapshot))
-            })
-            .await?;
-        // Compressing takes a while: away from the runtime and from the core lock.
-        let request = blocking(move || {
-            wire::pack(&Request::Sync {
-                device_id,
-                snapshot,
-            })
-        })
-        .await?;
-        let theirs = match self.exchange(&conn, &request, PEER_LIMIT).await? {
-            Answer::Synced { snapshot } if snapshot.device_id == peer.device_id => snapshot,
-            Answer::Error { reason } => return Err(reason.into_error(request.len())),
-            _ => return Err(unexpected()),
-        };
-        check_format(&theirs)?;
-        let merge = self
-            .shared
-            .with_core(move |core| {
-                let options = MergeOptions {
-                    strategies,
-                    acked_seq: theirs.ack,
-                };
-                merge(core, &theirs, options)
-            })
-            .await?;
-        Ok(SessionReport { peer, merge })
+        let request = wire::pack(&request(own_id))?;
+        match self.exchange(&conn, &request, limit).await? {
+            Answer::Error { reason } => Err(reason.into_error(request.len())),
+            answer => Ok((peer, answer)),
+        }
     }
 
     fn address_of(
@@ -175,6 +179,19 @@ fn connect_error(error: ConnectError) -> NetError {
         }
         _ => NetError::Unreachable,
     }
+}
+
+/// Merges `remote` for the plugs it carries, if its format is ours.
+fn merge(
+    core: &mut Core,
+    remote: &Snapshot,
+    mut strategies: BTreeMap<String, Strategy>,
+) -> Result<MergeReport, NetError> {
+    if remote.format != sync::FORMAT {
+        return Err(NetError::Protocol("unsupported snapshot format".into()));
+    }
+    strategies.retain(|plug, _| remote.plugs.iter().any(|p| &p.id == plug));
+    Ok(core.merge(remote, &MergeOptions { strategies })?)
 }
 
 fn unexpected() -> NetError {

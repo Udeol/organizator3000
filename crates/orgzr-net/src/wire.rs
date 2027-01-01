@@ -1,5 +1,5 @@
-//! Wire protocol version 2 (IF-3): one request and one answer, each a 4-byte big-endian length
-//! then that many bytes of gzipped JSON.
+//! Wire protocol version 3 (IF-3, amended by IF-13): one request and one answer, each a 4-byte
+//! big-endian length then that many bytes of gzipped JSON.
 
 use std::io::Read;
 use std::time::Duration;
@@ -15,9 +15,9 @@ use tokio::time::timeout;
 
 use crate::NetError;
 
-pub(crate) const ALPN: &[u8] = b"orgzr/2";
-/// Size limit of a first message from a key that is not a trusted peer.
-pub(crate) const STRANGER_LIMIT: usize = 64 * 1024;
+pub(crate) const ALPN: &[u8] = b"orgzr/3";
+/// Size limit of every request, from anyone, and of the answers that carry no snapshot.
+pub(crate) const SMALL_LIMIT: usize = 64 * 1024;
 /// Size limit of any message, compressed or not.
 pub(crate) const PEER_LIMIT: usize = 64 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
@@ -30,17 +30,18 @@ pub(crate) enum Request {
         device_id: Id,
         name: String,
     },
-    Sync {
-        device_id: Id,
-        snapshot: Snapshot,
-    },
+    /// Asks for a snapshot; `plugs` empty means all of them.
+    Receive { device_id: Id, plugs: Vec<String> },
+    /// Says that there is something new to receive. Carries no data.
+    Changed { device_id: Id },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Answer {
     Paired { device_id: Id, name: String },
-    Synced { snapshot: Snapshot },
+    Snapshot { snapshot: Snapshot },
+    Noted,
     Error { reason: Reason },
 }
 
@@ -131,25 +132,8 @@ pub(crate) async fn receive<T: DeserializeOwned + Send + 'static>(
     limit: usize,
     silence: Duration,
 ) -> Result<T, NetError> {
-    let length = receive_length(stream, silence).await?;
-    receive_body(stream, length, limit, silence).await
-}
-
-/// The first 4 bytes of a message: the length of its body.
-pub(crate) async fn receive_length(
-    stream: &mut RecvStream,
-    silence: Duration,
-) -> Result<usize, NetError> {
     let length = read_bytes(stream, 4, silence).await?;
-    Ok(u32::from_be_bytes([length[0], length[1], length[2], length[3]]) as usize)
-}
-
-pub(crate) async fn receive_body<T: DeserializeOwned + Send + 'static>(
-    stream: &mut RecvStream,
-    length: usize,
-    limit: usize,
-    silence: Duration,
-) -> Result<T, NetError> {
+    let length = u32::from_be_bytes([length[0], length[1], length[2], length[3]]) as usize;
     within_limit(length, limit)?;
     let body = read_bytes(stream, length, silence).await?;
     crate::node::blocking(move || unpack(&body, limit)).await

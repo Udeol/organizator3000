@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use iroh::endpoint::{PortmapperConfig, QuicTransportConfig, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMode};
 use orgzr_core::kit::{Id, now_ms};
-use orgzr_core::{Core, MergeOptions, MergeReport, Snapshot, TrustedPeer, sync};
+use orgzr_core::{Core, MergeReport, TrustedPeer};
 use tokio::sync::Semaphore;
 
 use crate::wire::ALPN;
@@ -60,7 +60,10 @@ pub struct SessionReport {
 /// What `Node::serve` reports.
 pub enum Event {
     Paired(TrustedPeer),
-    Synced(SessionReport),
+    /// This peer received our data.
+    Sent(TrustedPeer),
+    /// This peer says that it has something new.
+    Changed(TrustedPeer),
     Failed(NetError),
 }
 
@@ -254,25 +257,6 @@ pub(crate) async fn blocking<T: Send + 'static>(
 /// Our name as sent to the other side, which refuses an empty one.
 pub(crate) fn sent_name(core: &Core) -> Result<String, NetError> {
     Ok(core.device_name()?.unwrap_or_else(|| "unnamed".into()))
-}
-
-pub(crate) fn check_format(snapshot: &Snapshot) -> Result<(), NetError> {
-    if snapshot.format != sync::FORMAT {
-        return Err(NetError::Protocol("unsupported snapshot format".into()));
-    }
-    Ok(())
-}
-
-/// Merges `remote` for the plugs it carries, with the strategies of the calling side.
-pub(crate) fn merge(
-    core: &mut Core,
-    remote: &Snapshot,
-    mut options: MergeOptions,
-) -> Result<MergeReport, NetError> {
-    options
-        .strategies
-        .retain(|plug, _| remote.plugs.iter().any(|p| &p.id == plug));
-    Ok(core.merge(remote, &options)?)
 }
 
 #[cfg(test)]
