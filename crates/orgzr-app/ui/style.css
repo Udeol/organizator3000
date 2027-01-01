@@ -164,6 +164,37 @@ input::placeholder { color: var(--muted); }
 input:focus { border-bottom-color: var(--accent); }
 input:focus-visible { outline: none; box-shadow: 0 1px 0 var(--accent); }
 
+/* What the other devices changed, under the messages. */
+#changes { color: var(--muted); font-size: 13px; }
+
+#changes li {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+  min-height: 0;
+  padding: 0 20px;
+  overflow-wrap: anywhere;
+}
+
+#changes button { padding: 0; color: var(--muted); text-align: left; }
+
+#changes:not(:empty) { margin-bottom: 6px; }
+
+fieldset { margin: 0 0 16px; padding: 0 20px; border: 0; }
+
+legend { padding: 0; }
+
+fieldset label { display: flex; align-items: center; gap: 12px; min-height: 44px; }
+
+fieldset label > span { display: flex; flex-direction: column; }
+
+input[type="radio"] { flex: none; width: auto; min-height: 0; margin: 0; accent-color: var(--text); }
+
+input[type="radio"]:focus-visible { outline: 2px solid var(--accent); box-shadow: none; }
+
+/* A phone has no sidebar to label. */
+#labels { display: none; }
+
 /* Before the list in the page, for the order of Tab on a computer; under it on a phone. */
 #add { order: 1; padding: 8px 20px calc(12px + env(safe-area-inset-bottom)); }
 
@@ -196,6 +227,17 @@ dialog button { margin-right: 16px; }
 
 #sidebar { display: none; }
 
+.icon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 /* A computer window (IF-10): the sidebar, then the content. */
 @media (min-width: 700px) and (min-height: 480px) {
   body { flex-direction: row; }
@@ -206,19 +248,28 @@ dialog button { margin-right: 16px; }
     flex-direction: column;
     align-items: stretch;
     justify-content: space-between;
-    width: 200px;
-    padding: 16px 20px;
+    width: 64px;
+    padding: 16px 10px;
   }
 
   #sidebar div { display: flex; flex-direction: column; }
 
-  #sidebar button { padding: 0; text-align: left; }
+  #sidebar button { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 0; }
 
   #sidebar [aria-current] { color: var(--text); }
 
-  #sidebar .sync { display: flex; align-items: center; gap: 8px; }
+  /* The dot takes the width of an icon, so that the names line up. */
+  #sidebar .dot { flex: none; margin: 0 5px; }
 
-  #sidebar .dot { flex: none; }
+  #sidebar .label { display: none; }
+
+  #sidebar.labelled { width: 200px; padding: 16px 20px; }
+
+  #sidebar.labelled button { justify-content: flex-start; text-align: left; }
+
+  #sidebar.labelled .label { display: inline; }
+
+  #labels { display: block; }
 
   .screen { min-width: 0; max-width: 640px; }
 

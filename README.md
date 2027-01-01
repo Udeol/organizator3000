@@ -81,8 +81,9 @@ only: run `sync with` on each side to bring both up to date. `-s` takes the same
 
 ### App
 
-Tauri 2, in `crates/orgzr-app`: the shopping list and pairing (by QR code or link), then one button
-to sync. In French if the system language is French, else in English. It syncs only while it is open.
+Tauri 2, in `crates/orgzr-app`: the shopping list and pairing (by QR code or link), then receiving the
+changes of the other devices. In French if the system language is French, else in English. It syncs only
+while it is open.
 Needs `cargo install tauri-cli --locked`; Android also needs `JAVA_HOME`, `ANDROID_HOME` and
 `NDK_HOME` (see the local `.envrc`).
 
@@ -99,5 +100,7 @@ node --test tests/*.mjs                # screen logic (ui/logic.js)
 launch is refused until it is allowed in System Settings, Privacy & Security.
 To try a release on real devices: `docs/test-release-0.1.md`.
 
-Type `milk:2` to add an item with a quantity; tap an item to check it. The dot at the top syncs:
-hollow until every paired device is reached, full once up to date.
+Type `milk:2` to add an item with a quantity; tap an item to check it. The dot receives the changes of
+the other devices, deletions included, and changes nothing on them: hollow while there may be something to
+receive, full once everything was received. The app names what each device changed. Settings (behind
+Devices on a phone) turn on automatic receiving and, on a computer, show the names in the icon sidebar.

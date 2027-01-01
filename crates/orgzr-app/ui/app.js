@@ -1,6 +1,15 @@
 // Draws the state of logic.js and forwards what the user does. No rule of the app lives here.
 import { refused, scan } from "./camera.js";
-import { cameraWanted, createApp, pickLanguage, shortcut, shortcutHint, translate } from "./logic.js";
+import {
+  cameraWanted,
+  createApp,
+  describeChanges,
+  pickLanguage,
+  shortcut,
+  shortcutHint,
+  translate,
+  when,
+} from "./logic.js";
 import { openCamera } from "./viewfinder.js";
 
 const { core, event, app: tauriApp } = window.__TAURI__;
@@ -10,7 +19,6 @@ const t = (key, params) => translate(texts, key, params);
 
 const $ = (id) => document.getElementById(id);
 const app = createApp({ invoke: core.invoke, listen: event.listen, confirm: ask });
-const dates = new Intl.DateTimeFormat(language, { dateStyle: "medium" });
 // What is on screen, to redraw only what changed: a redraw loses the focus and the selection.
 const drawn = {};
 let ticking;
@@ -33,9 +41,13 @@ function ask(key, params) {
   );
 }
 
+const said = (ms) => when(ms, Date.now(), language);
+
 function lineText({ key, params }) {
-  const named = key.startsWith("error.") && params.name;
-  return named ? t("sync.named", { name: params.name, message: t(key) }) : t(key, params);
+  if (key.startsWith("error.") && params.name) {
+    return t("sync.named", { name: params.name, message: t(key) });
+  }
+  return t(key, params.received_at ? { ...params, when: said(params.received_at) } : params);
 }
 
 function itemRow(item) {
@@ -54,8 +66,25 @@ function itemRow(item) {
   return element("li", { className: item.checked ? "checked" : "" }, toggle, remove);
 }
 
+// A few changes are named; above, pressing the line shows the names.
+function changeRow(entry) {
+  const { summary, detail } = describeChanges(entry, t);
+  if (detail === null) return element("li", {}, element("span", { textContent: summary }));
+  const names = element("span", { textContent: detail, hidden: true });
+  const toggle = element("button", { type: "button", textContent: summary });
+  toggle.dataset.focus = `changes ${entry.id}`;
+  toggle.setAttribute("aria-expanded", false);
+  toggle.addEventListener("click", () => {
+    names.hidden = !names.hidden;
+    toggle.setAttribute("aria-expanded", !names.hidden);
+  });
+  return element("li", {}, toggle, names);
+}
+
 function peerRow(peer) {
-  const date = dates.format(peer.paired_at);
+  const received = peer.received_at
+    ? t("devices.received", { when: said(peer.received_at) })
+    : t("devices.never_received");
   const remove = element("button", { type: "button", textContent: t("devices.remove") });
   remove.dataset.focus = `peer ${peer.id}`;
   remove.setAttribute("aria-label", t("devices.remove_label", { name: peer.name }));
@@ -64,7 +93,7 @@ function peerRow(peer) {
     "li",
     {},
     element("span", { className: "name", textContent: peer.name }),
-    element("span", { className: "muted", textContent: t("devices.paired_at", { date }) }),
+    element("span", { className: "muted", textContent: received }),
     remove,
   );
 }
@@ -77,16 +106,16 @@ function redraw(list, values, row) {
   if (focused) $(list).querySelector(`[data-focus="${focused}"]`)?.focus();
 }
 
-function drawMessages({ messages, syncing, joining }) {
+function drawMessages({ messages, received, syncing, joining }) {
   const lines = messages.map(lineText);
   if (syncing) lines.push(t("sync.running"));
   if (joining) lines.push(t("join.running"));
   const text = lines.join("\n");
+  const changes = received.map((entry) => describeChanges(entry, t).summary);
+  const spoken = [...lines, ...changes].join("\n");
   // Rewriting the same text would make a screen reader say it again.
-  if ($("announce").textContent === text) return;
-  for (const line of [$("announce"), ...document.querySelectorAll(".messages")]) {
-    line.textContent = text;
-  }
+  if ($("announce").textContent !== spoken) $("announce").textContent = spoken;
+  for (const line of document.querySelectorAll(".messages")) line.textContent = text;
 }
 
 function dotLabel({ syncing, synced, peers }) {
@@ -104,12 +133,21 @@ function drawList(state) {
 // The button of the phone header and the one of the sidebar, which also writes the state.
 function drawSync(state) {
   const label = dotLabel(state);
+  const title = [label, shortcutHint("S", navigator)].filter(Boolean).join(" ");
   for (const button of document.querySelectorAll(".sync")) {
     button.disabled = state.syncing;
     button.classList.toggle("synced", state.synced);
     button.setAttribute("aria-label", label);
+    button.title = title;
     const words = button.querySelector(".state");
     if (words) words.textContent = label;
+  }
+}
+
+function drawSettings({ settings }) {
+  $("sidebar").classList.toggle("labelled", settings.sidebar_labels);
+  for (const radio of document.querySelectorAll("#screen-settings input")) {
+    radio.checked = String(settings[radio.name]) === radio.value;
   }
 }
 
@@ -215,9 +253,9 @@ async function scanInvite() {
   await app.join(text);
 }
 
-// Every screen but the list belongs to Appareils.
+// The screens of a pairing belong to Appareils.
 function markSection(screen) {
-  const current = screen === "list" ? "list" : "devices";
+  const current = screen === "list" || screen === "settings" ? screen : "devices";
   for (const button of document.querySelectorAll("#sidebar [data-open]")) {
     if (button.dataset.open === current) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
@@ -230,6 +268,7 @@ function arrive(screen) {
   }
   stopScan();
   markSection(screen);
+  $(`screen-${screen}`).querySelector(".messages").after($("changes"));
   // On a computer, the list is ready to type; on a phone that would open the keyboard.
   const typing = screen === "list" && typingLayout.matches;
   (typing ? $("item") : $(`screen-${screen}`).querySelector("h1")).focus();
@@ -245,6 +284,8 @@ function render(state) {
     if (android) followBack(state.screen);
   }
   drawList(state);
+  redraw("changes", state.received, changeRow);
+  drawSettings(state);
   drawSync(state);
   drawDevices(state);
   drawInvite(state);
@@ -263,8 +304,11 @@ function translatePage() {
   for (const node of document.querySelectorAll("[data-i18n-aria-label]")) {
     node.setAttribute("aria-label", t(node.dataset.i18nAriaLabel));
   }
-  for (const node of document.querySelectorAll("[data-shortcut]")) {
-    node.title = shortcutHint(node.dataset.shortcut, navigator);
+  // An icon says its name in the tooltip; the sync button's one follows its state.
+  for (const node of document.querySelectorAll("[data-shortcut]:not(.sync)")) {
+    const key = node.matches("button") ? node.dataset.i18nAriaLabel : undefined;
+    const hint = shortcutHint(node.dataset.shortcut, navigator);
+    node.title = [key && t(key), hint].filter(Boolean).join(" ");
   }
 }
 
@@ -315,6 +359,7 @@ const ACTIONS = {
   sync: () => app.pressSync(),
   list: () => show("list"),
   devices: () => show("devices"),
+  settings: () => show("settings"),
   back() {
     // A name being typed is dropped: leaving the field would send it.
     $("name").value = app.state.device.name;
@@ -357,6 +402,12 @@ for (const button of document.querySelectorAll(".sync")) {
 }
 document.addEventListener("keydown", onKey);
 document.addEventListener("visibilitychange", followVisibility);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") app.returned();
+});
+for (const radio of document.querySelectorAll("#screen-settings input")) {
+  radio.addEventListener("change", () => app.setSetting(radio.name, radio.value === "true"));
+}
 $("clear").addEventListener("click", () => app.clearChecked());
 $("from-plan").addEventListener("click", () => app.addFromPlan());
 $("copy").addEventListener("click", copyLink);
