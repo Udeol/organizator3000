@@ -86,13 +86,11 @@ enum SyncCommand {
         #[arg(short, long)]
         strategy: Vec<String>,
     },
-    /// Wait for a paired device and sync with it.
+    /// Wait for a paired device and give it this device's data, which does not change.
     ///
-    /// The calling device chooses the strategies, and they apply here too: `mirror-*` makes
-    /// this device an exact copy of the caller (deletions included) or the reverse. Pair
-    /// only devices you trust with all your data.
+    /// Pair only devices you trust with all your data.
     Serve(net::ReachArgs),
-    /// Sync with a paired device that runs `sync serve`.
+    /// Receive the changes of a paired device that runs `sync serve`.
     With(net::WithArgs),
 }
 
@@ -491,35 +489,23 @@ fn sync(mut core: Core, db: &Path, command: SyncCommand) -> AnyResult<()> {
             };
             strategies.retain(|plug, _| plugs.contains(plug));
 
-            let acked_seq = match (&reply, remote.ack) {
-                (Some(path), _) => {
-                    let names: Vec<&str> = plugs.iter().map(String::as_str).collect();
-                    let mut ours = core.export(&names)?;
-                    ours.ack = Some(remote.seq);
-                    ours.strategies = strategies.clone();
-                    std::fs::write(path, ours.to_json()?)?;
-                    println!(
-                        "Reply written to {}: import it on the other device.",
-                        path.display()
-                    );
-                    Some(ours.seq)
-                }
-                (None, Some(ack)) => Some(ack),
-                (None, None) => {
-                    eprintln!(
-                        "Warning: the other device has not received this device's data; \
-                         use --reply to send it."
-                    );
-                    None
-                }
-            };
-            let report = core.merge(
-                &remote,
-                &MergeOptions {
-                    strategies,
-                    acked_seq,
-                },
-            )?;
+            if let Some(path) = &reply {
+                let names: Vec<&str> = plugs.iter().map(String::as_str).collect();
+                let mut ours = core.export(&names)?;
+                ours.strategies = strategies.clone();
+                std::fs::write(path, ours.to_json()?)?;
+                println!(
+                    "Reply written to {}: import it on the other device.",
+                    path.display()
+                );
+            } else if remote.strategies.is_empty() {
+                // Only a reply carries strategies.
+                eprintln!(
+                    "Warning: the other device has not received this device's data; \
+                     use --reply to send it."
+                );
+            }
+            let report = core.merge(&remote, &MergeOptions { strategies })?;
             print_report(&report);
         }
         SyncCommand::Serve(args) => net::sync_serve(core, db, args)?,

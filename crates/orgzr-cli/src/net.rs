@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use orgzr_core::kit::now_ms;
-use orgzr_core::{Core, TrustedPeer};
+use orgzr_core::{Core, Strategy, TrustedPeer};
 use orgzr_net::{Event, Identity, Invite, Node, Options, Reach};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -66,10 +66,11 @@ pub struct WithArgs {
     /// Reach the peer at this address of this machine (see `sync serve --loopback`).
     #[arg(long, value_name = "IP:PORT")]
     loopback: Option<SocketAddr>,
-    /// Plugs to sync, comma-separated (all if omitted).
+    /// Plugs to receive, comma-separated (all if omitted).
     #[arg(short, long)]
     plugs: Option<String>,
-    /// Conflict strategy, as for `sync import`.
+    /// Conflict strategy, as for `sync import`; it applies to this device only, so
+    /// `mirror-me` is refused.
     #[arg(short, long)]
     strategy: Vec<String>,
 }
@@ -158,8 +159,8 @@ pub fn sync_serve(core: Core, db: &Path, args: ReachArgs) -> AnyResult<()> {
                 println!("Listening on {address}");
             }
         }
-        let synced = |event: &Event| matches!(event, Event::Synced(_));
-        serve_until(&node, synced, std::future::pending::<()>()).await;
+        let sent = |event: &Event| matches!(event, Event::Sent(_));
+        serve_until(&node, sent, std::future::pending::<()>()).await;
         Ok(())
     })
 }
@@ -177,6 +178,12 @@ pub fn sync_with(core: Core, db: &Path, args: WithArgs) -> AnyResult<()> {
         .filter(|k| plugs.is_empty() || plugs.contains(&k.as_str()))
         .collect();
     let strategies = parse_strategies(&args.strategy, &all, core.device_id(), peer.device_id)?;
+    let mirror_me = Strategy::Mirror(core.device_id());
+    if strategies.values().any(|s| *s == mirror_me) {
+        return Err(
+            "mirror-me would change nothing here: run mirror-them on the other device".into(),
+        );
+    }
     let reach = ReachArgs {
         loopback: args.loopback.is_some(),
     }
@@ -184,10 +191,12 @@ pub fn sync_with(core: Core, db: &Path, args: WithArgs) -> AnyResult<()> {
     on_network(async {
         let node = start(core, db, reach, Options::default()).await?;
         let report = node
-            .sync_with(peer.device_id, args.loopback, &plugs, strategies)
+            .receive_from(peer.device_id, args.loopback, &plugs, strategies)
             .await;
         node.close().await;
-        print_event(&Event::Synced(report?));
+        let report = report?;
+        println!("Received from {}.", report.peer.name);
+        print_report(&report.merge);
         Ok(())
     })
 }
@@ -242,10 +251,9 @@ async fn print_until(events: &mut UnboundedReceiver<Event>, ends: fn(&Event) -> 
 fn print_event(event: &Event) {
     match event {
         Event::Paired(peer) => println!("Paired with {}.", peer.name),
-        Event::Synced(report) => {
-            println!("Synced with {}.", report.peer.name);
-            print_report(&report.merge);
-        }
+        Event::Sent(peer) => println!("Sent to {}.", peer.name),
+        // Nothing to do here: `sync with` is how this device receives.
+        Event::Changed(_) => {}
         Event::Failed(e) => eprintln!("Connection failed: {e}"),
     }
 }
