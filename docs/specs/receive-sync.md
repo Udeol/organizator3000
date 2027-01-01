@@ -40,8 +40,8 @@ listed under "Replaced criteria".
 For a column written differently on the two sides, `Strategy::Merge` takes the most recent write (`Clock::newer_than`).
 This is safe with clocks that drift: a local edit is always stamped after the value it replaces.
 
-An edit beats a deletion: a row deleted on one side stays alive when the other side holds, in another column, a write
-more recent than the deleting side's.
+An edit beats a deletion, whichever came last: a row deleted on one side stays alive when the other side holds, in another
+column, a write more recent than the deleting side's write of that same column.
 
 `Strategy::Prefer(device)` takes that device's value for a column changed on both sides since the last reception;
 otherwise it is `Merge`. Changed since the last reception: our write has a `seq` above the peer's mark for us
@@ -59,7 +59,9 @@ is at least that `ts`. Both sides of a two-way file sync compute the same clock.
 
 ```rust
 pub struct PlugReport { /* as before, plus */ pub changes: Vec<RowChange> }
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowChange { pub table: String, pub id: Id, pub change: Change }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change { Added, Updated, Removed }
 ```
 
@@ -112,8 +114,8 @@ pub enum Event {
 4. Both are accepted only if the caller's proven key and `device_id` match one trusted peer, else `untrusted`.
    The serving side writes nothing to its database. `Sent` and `Changed` are reported as soon as the request is
    accepted, whatever becomes of the answer.
-5. Every request is small: 64 KiB at most, compressed or not, from anyone, and there within `hello_timeout`. Too
-   large: a stranger is answered `untrusted`, a trusted peer `too_large`; the event is `Failed(MessageTooLarge)` for both.
+5. Every request is small: 64 KiB at most, compressed or not, from anyone. The whole of it must have arrived
+   `hello_timeout` after the connection started, else `Failed(Timeout)`. Too large: a stranger is answered `untrusted`, a trusted peer `too_large`; the event is `Failed(MessageTooLarge)` for both.
    The limit of 64 MiB holds for the snapshot answered.
 
 ### IF-14: CLI
@@ -136,26 +138,31 @@ pub enum Event {
 
 - `changes`: `[{ id, name, change }]`, `change` being `added`, `updated` or `removed`, for shopping items only, in the order
   of the report. Empty when `status` is an error code. An `id` that is not a paired device gives `[]`.
-- Rust: `Backend::sync_now(&self, id: Option<&str>)`, `settings(&self)`, `set_settings(&self, Settings)`, with
-  `pub struct Settings { pub auto_sync: bool, pub sidebar_labels: bool }` (serde both ways).
+- Rust: `async fn sync_now(&self, id: Option<&str>) -> Result<Vec<SyncView>, AppError>`;
+  `settings(&self) -> Result<Settings, AppError>` and `set_settings(&self, Settings) -> Result<Settings, AppError>`, not
+  async, with `pub struct Settings { pub auto_sync: bool, pub sidebar_labels: bool }` (serde both ways, `Debug`, `Clone`,
+  `Copy`, `PartialEq`), exported by `orgzr_app_lib`.
+- The page invokes `sync_now` with `{ id }` for one device and without `id` for all, and `set_settings` with
+  `{ settings: { auto_sync, sidebar_labels } }`.
 - Events: `data_changed` after a reception; `peer_changed { id }` when a paired device announces something
   (`AppEvent::PeerChanged { id: String }`).
-- The app announces to every paired device, at the same time, 1 s after a shopping command that succeeded, or after a
-  reception that changed at least one row of any plug. Edits made during that second give one announcement. A device that
+- The app announces to every paired device, at the same time, 1 s after a `shop_*` command other than `shop_list`
+  succeeded, or after a reception that changed at least one row of any plug. Edits made during that second give one announcement. A device that
   cannot be reached is ignored. The announcement does not depend on the settings.
 
 ### IF-16: Page logic
 
 `logic.js`: `state` gains `settings: { auto_sync, sidebar_labels }`, `received: [{ id, name, changes }]` and the screen
-`"settings"`, whose parent is `devices`. New actions: `setSetting(name, value)`; `returned()`, called when the page is
+`"settings"`, whose parent is `devices`. New actions: `setSetting(name, value)`, `name` being
+`"auto_sync"` or `"sidebar_labels"`; `returned()`, called when the page is
 visible again.
 
-- `synced` (full dot): at least one device is paired, and each one was received since the start without a later
-  `peer_changed` or pairing. A local edit does not change it. In manual, `peer_changed` makes the dot hollow, and does
+- `synced` (full dot): at least one device is paired, and the last reception of each one since the start gave `ok`,
+  without a later `peer_changed` or pairing. `version_skipped` is not `ok`. A local edit does not change it. In manual, `peer_changed` makes the dot hollow, and does
   nothing else.
 - Manual: nothing is received without a press. Automatic: every device is received on `start`, on `returned()` and when
-  `auto_sync` is turned on; after `peer_changed`, that device only. Never two receptions at a time: what is asked during
-  one is done after it, once. Reloading the list after `data_changed` is the same in both.
+  `auto_sync` is turned on; after `peer_changed`, that device only. Never two receptions at a time: a
+  device asked during one is received once after it, and a request for all covers them. Reloading the list after `data_changed` is the same in both.
 - Pairing, as host or as guest, receives nothing, in both settings. It shows `pair.done`.
 - After a reception, `received` has one entry per device that changed something, in the order of the pairings. Entries
   add up: a later change of the same item replaces the earlier one, except `updated` after `added`, which stays `added`.
@@ -168,11 +175,13 @@ visible again.
 ```js
 /** What a device changed. `detail` is null up to 3 changes: `summary` then names them all. */
 export function describeChanges({ name, changes }, t); // -> { summary, detail }
-/** "18:02" for a time of the same day as `now`, else the date and the time. */
+/** The time (`Intl`, hour and minute on 2 digits: "18:02" in French) for the same local day as `now`, else the date, with
+    at least the day of the month, and that time. */
 export function when(ms, now, language);
 ```
 
-`describeChanges` groups in the order added, updated, removed: `Téléphone : ajouté Beurre, Lait ; supprimé Farine`. Above
+`t(key, params)` gives a text, as `translate` with the language file. `describeChanges` groups in the order added, updated,
+removed, with the words `ajouté`, `modifié`, `supprimé`: `Téléphone : ajouté Beurre, Lait ; supprimé Farine`. Above
 3: `summary` is `Téléphone : 12 changements`, `detail` the groups without the device's name.
 
 `shortcut` answers `"settings"` for Cmd or Ctrl + `,`.
@@ -205,8 +214,9 @@ Merge (`crates/orgzr-core/tests/acceptance_receive.rs`; "B receives A": B merges
   the roles of A and B exchanged, and when A edited another item meanwhile.
 - AC-69: given an item both hold, when A checks it and B deletes it, in either order, then once each has received the
   other, twice, both hold it, checked.
-- AC-70: given 3 devices and 40 random steps (add, rename, delete, receive from one other), for 50 fixed seeds, when each
-  device then receives the two others 4 times, then the three hold the same rows with the same values. Same with 2.
+- AC-70: given 3 devices and 40 random steps on tasks (add, rename with `Taskz::update`, remove, receive from one other),
+  for 50 fixed seeds, when each device then receives the two others 4 times, then the three hold the same task rows,
+  deleted ones included, with the same value in every data column. Same with 2 devices.
 - AC-71: given a title edited on A then on B, when A receives B with `Prefer(A)` and B receives A with `Merge`, then both
   hold A's title, and a further reception each way changes nothing.
 - AC-72: when a merge adds, edits and deletes rows, then `changes` names each once with its table, id and change; a row
@@ -223,7 +233,9 @@ Network (`crates/orgzr-net/tests/acceptance_sync.rs`)
 - AC-77: when B announces to A, then A gets `Changed` naming B, and neither database changes. To a device that is not
   running, `announce` fails with `Unreachable`.
 - AC-78: given a request announced above 64 KiB, or that expands above it, from a trusted peer, then it is answered
-  `too_large` and the event is `Failed(MessageTooLarge)`; from a stranger, `untrusted` with the same event. Given an
+  `too_large` and the event is `Failed(MessageTooLarge)`; from a stranger, `untrusted` with the same event. Given a
+  `hello_timeout` of 300 ms and a trusted caller that sends a valid request in pieces over 1 s, then it is not served and
+  the event is `Failed(Timeout)`. Given an
   answer announced above 64 MiB, or that expands above it, then the caller fails with `MessageTooLarge`.
 - AC-79: when A and B receive from each other at the same time, then both calls succeed, and once each has received again
   both converge.
@@ -245,15 +257,16 @@ CLI (`crates/orgzr-cli/tests/acceptance_cli.rs`)
   IF-14, without connecting. With `-s mirror-them`, an item that only B holds is removed on B and A is unchanged.
 
 Backend (`crates/orgzr-app/tests/acceptance_backend.rs`)
-- AC-87: given two paired devices, when A calls `sync_now` after B added, checked and removed items, then the view of B
+- AC-87: given A that has received two items of B, when B adds a third one, checks one, removes the other, and A calls
+  `sync_now`, then the view of B
   has `ok`, `received_at`, and the three changes with the items' names, the removed one included; B's list is the same as
   before; A gets `DataChanged`.
 - AC-88: when B edits its list, then A gets `PeerChanged` with B's id within 5 s, and A's list has not changed. Ten edits
-  in a row give fewer than four events.
-- AC-89: given three devices, B paired with A and C, when B receives a change from A, then C gets `PeerChanged`; when B
-  receives from A again, nothing new, then C gets no other event within 3 s.
+  in a row give at least one and fewer than four events within 5 s of the last one.
+- AC-89: given three devices, B paired with A and C, when B receives a change from A, then C gets `PeerChanged`. Once it
+  has, when B receives from A again with nothing new, then C gets no other one within 3 s of that call.
 - AC-90: when `join` succeeds, then both lists are as before and `received_at` is null on both sides.
-- AC-91: settings are false and false on a new database; after `set_settings`, they are kept when the backend starts
+- AC-91: both settings are false on a new database; after `set_settings`, they are kept when the backend starts
   again. Given an unreadable key file, they still work.
 - AC-92: `sync_now` with the id of one of two devices receives from that one only.
 
@@ -262,15 +275,15 @@ Page (`crates/orgzr-app/tests/acceptance_ui.test.mjs`)
   makes a full dot hollow.
 - AC-94: in automatic, `start`, `returned()` and turning `auto_sync` on invoke `sync_now` for all when a device is paired;
   `peer_changed` invokes it for that device only; a pairing does not invoke it.
-- AC-95: given a reception running, when `peer_changed` arrives twice for the same device, then one more reception starts
-  after the first one ends.
-- AC-96: the dot is full after every device was received, stays full after an edit, and is hollow after a failure, a
+- AC-95: in automatic, given a reception running, when `peer_changed` arrives twice for the same device, then one more
+  reception of that device starts after the first one ends.
+- AC-96: in manual, the dot is full after every device was received, stays full after an edit, and is hollow after a failure, a
   `peer_changed` or a pairing.
 - AC-97: after a reception with changes, `received` holds them; an edit keeps them; a second automatic reception adds to
   them as IF-16 says; a press of sync or leaving Courses empties them.
 - AC-98: after an automatic reception there is no `sync.up_to_date` line; an unreachable device gives
   `sync.unreachable_since` with its time, or `sync.unreachable` if it was never received.
-- AC-99: `describeChanges` names 3 changes, and counts 4 with their detail.
+- AC-99: `describeChanges` names 3 changes, with a null `detail`, and counts 4 with their detail, in French and English.
 - AC-100: `when` gives the time alone for the same day, the date and the time for the day before, in French and English.
 - AC-101: `setSetting` sends both settings, shows the answer, and keeps the old ones with a message on an error;
   `start` loads them; `back()` from `settings` goes to `devices`; Cmd+`,` and Ctrl+`,` answer `"settings"`.
@@ -278,7 +291,8 @@ Page (`crates/orgzr-app/tests/acceptance_ui.test.mjs`)
   line of the second too.
 
 Files (`crates/orgzr-app/tests/acceptance_desktop.test.mjs`)
-- AC-103: in `index.html`, each button of the sidebar has an icon or the dot, and an accessible name.
+- AC-103: in `index.html`, each button of `nav#sidebar` contains an inline `<svg>`, or `.dot` for sync. Those with an icon
+  have `data-i18n-aria-label`; the label of the sync button is written by `app.js`.
 
 Replaced criteria
 - Of `release-0.1.md`: AC-9 by AC-74, AC-10 by AC-75, AC-12 by AC-76 and AC-83, AC-14 by AC-78, AC-18 by AC-79, AC-19 by
