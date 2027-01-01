@@ -18,9 +18,11 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+data-encoding = "2.12.0"
 orgzr-core = { version = "0.1.0", path = "../orgzr-core" }
 orgzr-net = { version = "0.1.0", path = "../orgzr-net" }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rxing = { version = "0.9", default-features = false, features = ["encoding_rs", "decoders", "qrcode"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }

@@ -2,6 +2,7 @@
 
 mod backend;
 mod error;
+mod reader;
 
 use std::path::PathBuf;
 
@@ -12,6 +13,7 @@ pub use backend::{
     AppEvent, Backend, DeviceView, ImportView, InviteView, ItemView, PeerView, SyncView,
 };
 pub use error::{AppError, error_code};
+pub use reader::read_code;
 
 /// The backend, or why it could not start (every command then answers so, and the UI says it).
 struct AppState(Result<Backend, AppError>);
@@ -179,6 +181,7 @@ pub fn run() {
             invite_cancel,
             join,
             sync_now,
+            reader::command::read_code,
         ])
         .run(tauri::generate_context!())
         .expect("error while running orgzr");
