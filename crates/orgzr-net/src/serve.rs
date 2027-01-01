@@ -8,12 +8,12 @@ use std::time::Duration;
 use data_encoding::HEXLOWER_PERMISSIVE;
 use iroh::endpoint::{Connection, Incoming, IncomingAddr, RecvStream, SendStream};
 use orgzr_core::kit::{Id, now_ms};
-use orgzr_core::{Core, TrustedPeer, valid_device_name};
+use orgzr_core::{Core, Snapshot, TrustedPeer, valid_device_name};
 use subtle::ConstantTimeEq;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
-use crate::node::{Shared, lock, sent_name};
+use crate::node::{Shared, blocking, lock, sent_name};
 use crate::wire::{self, Answer, Reason, Request, SMALL_LIMIT};
 use crate::{Event, NetError, Node};
 
@@ -190,9 +190,12 @@ async fn handle(
             name,
         } => pair(shared, caller, &secret, device_id, &name).await,
         Request::Receive { device_id, plugs } => {
-            shared
+            let (snapshot, peer) = shared
                 .with_core(move |core| give(core, caller.key, device_id, &plugs))
-                .await
+                .await?;
+            // Compressed once the database is free again: the app waits for it meanwhile.
+            let frame = blocking(move || wire::pack(&Answer::Snapshot { snapshot })).await?;
+            Ok((frame, Event::Sent(peer)))
         }
         Request::Changed { device_id } => {
             let peer = shared
@@ -262,16 +265,14 @@ fn accepted(core: &Core, key: [u8; 32], device_id: Id) -> Result<TrustedPeer, Ne
         .ok_or(NetError::UntrustedPeer)
 }
 
-/// Our snapshot of the asked plugs, all of them if none is named. Writes nothing.
+/// Our snapshot of the asked plugs, all of them if none is named, and who asked. Writes nothing.
 fn give(
     core: &mut Core,
     key: [u8; 32],
     device_id: Id,
     plugs: &[String],
-) -> Result<(Vec<u8>, Event), NetError> {
+) -> Result<(Snapshot, TrustedPeer), NetError> {
     let peer = accepted(core, key, device_id)?;
     let asked: Vec<&str> = plugs.iter().map(String::as_str).collect();
-    let snapshot = core.export(&asked)?;
-    let frame = wire::pack(&Answer::Snapshot { snapshot })?;
-    Ok((frame, Event::Sent(peer)))
+    Ok((core.export(&asked)?, peer))
 }

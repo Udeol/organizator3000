@@ -34,7 +34,8 @@ pub enum Reach {
 
 pub struct Options {
     pub connect_timeout: Duration,
-    /// For the connection and the first 4 bytes; for a stranger, for its whole first message.
+    /// For the connection; for the whole request of anyone who calls; for the first 4 bytes of an
+    /// answer.
     pub hello_timeout: Duration,
     /// Longest silence allowed afterwards, snapshots of a trusted peer included.
     pub idle_timeout: Duration,
