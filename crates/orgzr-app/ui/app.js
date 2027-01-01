@@ -70,10 +70,13 @@ function itemRow(item) {
 function changeRow(entry) {
   const { summary, detail } = describeChanges(entry, t);
   if (detail === null) return element("li", {}, element("span", { textContent: summary }));
-  const names = element("span", { textContent: detail, hidden: true });
+  const focus = `changes ${entry.id}`;
+  // The line being replaced says whether it was open; an emptied list leaves none.
+  const open = $("changes").querySelector(`[data-focus="${focus}"][aria-expanded="true"]`) !== null;
+  const names = element("span", { textContent: detail, hidden: !open });
   const toggle = element("button", { type: "button", textContent: summary });
-  toggle.dataset.focus = `changes ${entry.id}`;
-  toggle.setAttribute("aria-expanded", false);
+  toggle.dataset.focus = focus;
+  toggle.setAttribute("aria-expanded", open);
   toggle.addEventListener("click", () => {
     names.hidden = !names.hidden;
     toggle.setAttribute("aria-expanded", !names.hidden);

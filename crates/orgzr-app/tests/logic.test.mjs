@@ -132,7 +132,7 @@ for (const [status, key] of [
   ["unreachable", "sync.unreachable"],
   ["version_skipped", "sync.version"],
 ]) {
-  test(`a ${status} line stays until each device it is about is received`, async () => {
+  test(`the ${key} line stays until each device it is about is received`, async () => {
     const ids = ["b", "c"];
     let answer = status;
     const { app, listeners } = launch({
