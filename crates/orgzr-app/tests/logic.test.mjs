@@ -8,16 +8,17 @@ const answers = { shop_list: [], peers: [], device: { name: "A", sync_error: nul
 
 function launch(commands) {
   const sent = [];
+  const listeners = {};
   const app = createApp({
-    invoke: async (command) => {
+    invoke: async (command, args) => {
       sent.push(command);
       const answer = { ...answers, ...commands }[command];
-      return typeof answer === "function" ? answer() : answer;
+      return typeof answer === "function" ? answer(args) : answer;
     },
-    listen: async () => {},
+    listen: async (event, handler) => void (listeners[event] = handler),
     confirm: async () => true,
   });
-  return { app, sent };
+  return { app, sent, listeners };
 }
 
 test("an invite that arrives after its screen was left is cancelled", async () => {
@@ -124,3 +125,32 @@ test("two settings chosen at once are both kept", async () => {
   await Promise.all([app.setSetting("sidebar_labels", true), app.setSetting("auto_sync", true)]);
   assert.deepEqual(app.state.settings, { auto_sync: true, sidebar_labels: true });
 });
+
+// receive-sync IF-16: a reception replaces only the lines of the devices it received. Names do
+// not tell devices apart, and one line may stand for several of them.
+for (const [status, key] of [
+  ["unreachable", "sync.unreachable"],
+  ["version_skipped", "sync.version"],
+]) {
+  test(`a ${status} line stays until each device it is about is received`, async () => {
+    const ids = ["b", "c"];
+    let answer = status;
+    const { app, listeners } = launch({
+      settings: { auto_sync: true, sidebar_labels: false },
+      peers: ids.map((id) => ({ id, name: "Phone", paired_at: 1 })),
+      sync_now: (args) => (args ? [args.id] : ids).map((id) => ({ id, name: "Phone", status: answer })),
+    });
+    const settled = () => new Promise(setImmediate);
+    const said = () => app.state.messages.map((line) => line.key);
+    await app.start();
+    await settled();
+    assert.deepEqual(said(), [key]);
+
+    answer = "ok";
+    for (const [id, left] of [["b", [key]], ["c", []]]) {
+      listeners.peer_changed({ payload: { id } });
+      await settled();
+      assert.deepEqual(said(), left);
+    }
+  });
+}

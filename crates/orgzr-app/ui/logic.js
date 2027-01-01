@@ -18,11 +18,38 @@ const STATUS_LINES = {
 const errorLine = (error) => ({ key: `error.${error?.code ?? "io"}`, params: {} });
 
 // A device never received has no date to give.
-function statusLine({ name, status, received_at }) {
+function statusText({ name, status, received_at }) {
   if (status === "unreachable" && received_at) {
     return { key: "sync.unreachable_since", params: { name, received_at } };
   }
+  // The version line names no device.
+  if (status === "version_skipped") return { key: STATUS_LINES[status].key, params: {} };
   return { key: STATUS_LINES[status]?.key ?? `error.${status}`, params: { name } };
+}
+
+/** `from` holds the ids of the devices a line is about: names do not tell them apart. */
+const statusLine = (view) => ({ ...statusText(view), from: [view.id] });
+
+/** The same line is said once, about all the devices of its copies. */
+function saidOnce(lines) {
+  const said = new Map();
+  for (const line of lines) {
+    const text = JSON.stringify([line.key, line.params]);
+    const other = said.get(text);
+    said.set(text, other?.from ? { ...line, from: [...other.from, ...line.from] } : line);
+  }
+  return [...said.values()];
+}
+
+/** The lines that a reception of the devices `ids` leaves: those about another one, or about none. */
+function untouched(lines, ids) {
+  return lines
+    .filter(({ key }) => key !== "sync.up_to_date")
+    .flatMap((line) => {
+      if (!line.from) return [line];
+      const from = line.from.filter((id) => !ids.includes(id));
+      return from.length ? [{ ...line, from }] : [];
+    });
 }
 
 /**
@@ -30,11 +57,7 @@ function statusLine({ name, status, received_at }) {
  * nothing new.
  */
 function syncLines(statuses, pressed) {
-  const lines = statuses
-    .filter(({ status }) => status !== "ok")
-    .map(statusLine)
-    // The version line names no device: it is said once.
-    .filter(({ key }, i, all) => key !== "sync.version" || all.findIndex((l) => l.key === key) === i);
+  const lines = statuses.filter(({ status }) => status !== "ok").map(statusLine);
   const upToDate = statuses
     .filter(({ status, changes = [] }) => status === "ok" && changes.length === 0)
     .map(({ name }) => name);
@@ -152,6 +175,10 @@ export function createApp({ invoke, listen, confirm }) {
   const fresh = new Set();
   // Those that announced something since the running reception started: it may have missed it.
   const late = new Set();
+  // How many pairings were announced since the start.
+  let pairings = 0;
+  // Until they are, what is shown may not be what is stored.
+  let settingsLoaded = false;
   // The devices still to receive from, by id; `undefined` stands for all of them.
   const asked = new Set();
   // Each list command answers with the whole list: in order, no older answer comes last.
@@ -183,15 +210,17 @@ export function createApp({ invoke, listen, confirm }) {
     }
   }
 
+  /** Whether the command answered, and `field` shows its answer. */
   async function load(field, command) {
     const value = await call(command);
     if (value) set({ [field]: value });
+    return Boolean(value);
   }
 
   const loadItems = () => load("items", "shop_list");
   const loadPeers = () => load("peers", "peers");
   const loadDevice = () => load("device", "device");
-  const loadSettings = () => load("settings", "settings");
+  const loadSettings = async () => (settingsLoaded = await load("settings", "settings"));
 
   async function edit(command, args) {
     say();
@@ -200,29 +229,32 @@ export function createApp({ invoke, listen, confirm }) {
     return Boolean(items);
   }
 
-  // A pairing announced during a sync stays above its result.
-  const pairings = () => state.messages.filter((line) => line.key === "pair.done");
-
   /** One reception, from the device `id`, or from all of them. */
   async function receiveFrom(id, pressed) {
     late.clear();
+    const pairingsBefore = pairings;
     let statuses;
     try {
       statuses = await invoke("sync_now", id ? { id } : undefined);
     } catch (error) {
       if (id) fresh.delete(id);
       else fresh.clear();
-      set({ messages: [...pairings(), errorLine(error)] });
+      const from = id ? [id] : state.peers.map((peer) => peer.id);
+      set({ messages: saidOnce([...state.messages, { ...errorLine(error), from }]) });
       return;
     }
     for (const view of statuses) {
-      if (view.status === "ok" && !late.has(view.id)) fresh.add(view.id);
+      // A pairing made meanwhile: this answer may be older than what it brought.
+      if (view.status === "ok" && !late.has(view.id) && pairings === pairingsBefore) {
+        fresh.add(view.id);
+      }
       else fresh.delete(view.id);
     }
     await loadPeers();
+    const ids = statuses.map((view) => view.id);
     set({
       received: addReceived(state.received, statuses, state.peers),
-      messages: [...pairings(), ...syncLines(statuses, pressed)],
+      messages: saidOnce([...untouched(state.messages, ids), ...syncLines(statuses, pressed)]),
     });
   }
 
@@ -292,6 +324,7 @@ export function createApp({ invoke, listen, confirm }) {
 
   // A pairing receives nothing: there may be something to receive again.
   function paired(name, patch) {
+    pairings += 1;
     fresh.clear();
     set({ ...patch, messages: [pairedLine(name)] });
   }
@@ -378,10 +411,13 @@ export function createApp({ invoke, listen, confirm }) {
     setSetting(name, value) {
       return settingsTurn(async () => {
         say();
+        const wasOn = state.settings.auto_sync;
+        // Both are sent: one that never loaded would overwrite what is stored.
+        if (!settingsLoaded && !(await loadSettings())) return;
         const settings = { ...state.settings, [name]: value };
         const kept = await call("set_settings", { settings });
         if (!kept) return;
-        const turnedOn = kept.auto_sync && !state.settings.auto_sync;
+        const turnedOn = kept.auto_sync && !wasOn;
         set({ settings: kept });
         if (turnedOn) receiveAll();
       });
