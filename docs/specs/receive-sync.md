@@ -54,6 +54,9 @@ When the side taken is not the most recent write (a row kept alive, a preferred 
 clock `{ ts: <ts of the other write> + 1, device: <device of the write taken> }`, no origin, and the row's `updated_at`
 is at least that `ts`. Both sides of a two-way file sync compute the same clock.
 
+A received clock whose `ts` is negative or above 2^53 makes the whole snapshot refused (`CoreError::Snapshot`), before
+anything is written: near the limit of an integer, the next local edit would break the database.
+
 `Strategy::Mirror` is unchanged: it copies the clocks of its reference and writes nothing again.
 
 `PeerMarks.local_seq`, `Snapshot.ack` and `MergeOptions.acked_seq` are removed, as nothing reads them. The column
@@ -149,7 +152,9 @@ pub enum Event {
 - Events: `data_changed` after a reception; `peer_changed { id }` when a paired device announces something
   (`AppEvent::PeerChanged { id: String }`).
 - The app announces to every paired device, at the same time, 1 s after a `shop_*` command other than `shop_list`
-  succeeded, or after a reception that changed at least one row of any plug. Edits made during that second give one announcement. A device that
+  succeeded, or after a reception that changed at least one row of any plug.
+  A reception is not announced to the device it came from, unless the same second also holds an edit or a reception from
+  another one. Edits made during that second give one announcement. A device that
   cannot be reached is ignored. The announcement does not depend on the settings.
 
 ### IF-16: Page logic
@@ -175,6 +180,7 @@ visible again.
   same line is never there twice.
   An unreachable device already received gives `sync.unreachable_since`, with `params.received_at` in milliseconds.
 - `peers` is read again after each reception.
+- While the settings could not be loaded, `setSetting` loads them first, and changes nothing if that fails again.
 
 ```js
 /** What a device changed. `detail` is null up to 3 changes: `summary` then names them all. */
@@ -203,7 +209,7 @@ says what each does) and `Libellés de la barre` (`Masqués`, `Affichés`). The 
 applies at once. On a phone, Appareils has a `Réglages` button in its header.
 
 **Changes.** Under the messages, on every screen: one line per entry of `received`; with a `detail`, pressing the line shows or
-hides it.
+hides it; a later reception leaves it as it was.
 
 **Appareils.** Each device shows `Reçu : 18:02`, or `Rien reçu` if never, in place of the pairing date.
 
@@ -301,6 +307,19 @@ Files (`crates/orgzr-app/tests/acceptance_desktop.test.mjs`)
 - AC-103: in `index.html`, each button of `nav#sidebar` contains an inline `<svg>`, or `.dot` for sync. Those with an icon
   have `data-i18n-aria-label`; the label of the sync button is written by `app.js`.
 
+Found by the review
+- AC-105: given a snapshot with one clock at `i64::MAX`, at 2^53 + 1 or at -1, when it is merged, then it fails with
+  `CoreError::Snapshot` and the export is the same as before; at 2^53, it is merged.
+- AC-106: given `sidebar_labels` stored as true and a `settings` command that fails at `start`, when
+  `setSetting("auto_sync", true)` runs, then `set_settings` receives both as true; if `settings` fails again,
+  `set_settings` is not invoked.
+- AC-107: given a reception of A running, when a pairing with A is announced before its answer, then the dot is hollow
+  after it.
+- AC-108: given a database whose `_orgzr_peers.local_seq` is not -1, as 0.1.1 wrote it, when both devices receive each
+  other, then a deletion made on one and an addition on the other are on both.
+- AC-109: given B paired with A and C, when B receives a change from A, then C gets `PeerChanged` and A gets none within
+  3 s.
+
 Replaced criteria
 - Of `release-0.1.md`: AC-9 by AC-74, AC-10 by AC-75, AC-12 by AC-76 and AC-83, AC-14 by AC-78, AC-18 by AC-79, AC-19 by
   AC-80, AC-20 by AC-71, AC-22 by AC-85, AC-29 by AC-87 and AC-88, AC-41 by IF-13 (5), AC-42 by AC-81, AC-43 by AC-82 for
@@ -342,6 +361,10 @@ Replaced criteria
 - D-31: `mirror-me` is refused rather than ignored: it would end well and do nothing.
 - D-32: the icons are drawn in the page: three shapes do not justify an icon library.
 - D-33: version 0.1.2, to install on both devices.
+- D-34: a device is not told about its own changes coming back: its dot would go hollow with nothing to receive.
+- D-35: a device removed while its reception runs is still merged, this last time: the user had asked for it.
+- D-36: where 0.1.1 had kept an older value, a third device that holds the more recent one wins after the update. The
+  devices agree in any case.
 
 ## Out of scope for tests
 
