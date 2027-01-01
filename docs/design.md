@@ -50,3 +50,15 @@ text and `Retirer`. At the bottom, `Ajouter un appareil` (accent) and `Rejoindre
 
 **QR code**. The code in the centre, the time left in the header, `Copier le lien` (accent) under the code,
 `Annuler` at the bottom.
+
+## On a computer
+
+Same rules, another layout (`docs/specs/desktop-and-camera.md`, IF-10): a phone screen in a window is not a computer
+app.
+
+- A 200 px sidebar on the same background: space separates it, not a line. `Courses` at the top; `Appareils` and the
+  sync dot with its state in words at the bottom. The current section is in `--text`, the other muted: the accent
+  stays on the dot and the main action.
+- The content is 640 px wide at most, next to the sidebar, not centred: the list stays where the eye left it.
+- The add field is above the list, and ready to type.
+- What only the mouse needs (`×`) shows on the line under the pointer.
