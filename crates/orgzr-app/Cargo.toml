@@ -1,0 +1,36 @@
+[package]
+name = "orgzr-app"
+version = "0.1.1"
+edition = "2024"
+description = "orgzr GUI (Tauri 2): desktop and mobile"
+
+[lib]
+# Mobile builds load the app as a library; the `_lib` suffix avoids a name clash with
+# the binary on Windows (Tauri convention).
+name = "orgzr_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "orgzr-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+data-encoding = "2.12.0"
+orgzr-core = { version = "0.1.0", path = "../orgzr-core" }
+orgzr-net = { version = "0.1.0", path = "../orgzr-net" }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rxing = { version = "0.9", default-features = false, features = ["encoding_rs", "decoders", "qrcode"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1.55.1", features = ["rt"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+gethostname = "1.1.0"

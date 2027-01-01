@@ -1,0 +1,9 @@
+[package]
+name = "orgzr-mealz"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+orgzr-kit = { version = "0.1.0", path = "../orgzr-kit" }
+rand = "0.9.2"
+thiserror = "2.0.21"

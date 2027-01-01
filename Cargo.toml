@@ -1,6 +1,13 @@
-[package]
-name = "organizator3000"
-version = "0.1.0"
-edition = "2024"
-
-[dependencies]
+[workspace]
+resolver = "3"
+members = [
+    "crates/orgzr-kit",
+    "crates/orgzr-core",
+    "crates/orgzr-cli",
+    "crates/orgzr-mealz",
+    "crates/orgzr-shopz",
+    "crates/orgzr-taskz",
+    "crates/orgzr-app",
+    "crates/orgzr-net",
+]
+# Shared dependencies can go in [workspace.dependencies] later.

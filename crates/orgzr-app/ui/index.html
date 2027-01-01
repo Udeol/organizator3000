@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>orgzr</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <!-- The navigation of a computer window (IF-10); a phone has it in the headers. -->
+  <nav id="sidebar">
+    <button type="button" data-open="list" data-i18n="list.title" data-shortcut="1"></button>
+    <div>
+      <button type="button" data-open="devices" data-i18n="devices.title" data-shortcut="2"></button>
+      <button type="button" class="sync" data-shortcut="S">
+        <span class="dot"></span><span class="state"></span>
+      </button>
+    </div>
+  </nav>
+
+  <section id="screen-list" class="screen">
+    <header>
+      <h1 tabindex="-1" data-i18n="list.title"></h1>
+      <nav>
+        <button type="button" data-open="devices" data-i18n="devices.title"></button>
+        <button type="button" class="sync"><span class="dot"></span></button>
+      </nav>
+    </header>
+    <div class="messages"></div>
+    <form id="add">
+      <input id="item" type="text" autocomplete="off" enterkeyhint="done" data-shortcut="N"
+             data-i18n-placeholder="list.add" data-i18n-aria-label="list.add">
+    </form>
+    <main>
+      <ul id="items"></ul>
+      <p id="empty" class="muted" data-i18n="list.empty" hidden></p>
+      <button type="button" id="clear" class="quiet" data-i18n="list.clear" hidden></button>
+      <button type="button" id="from-plan" class="quiet" data-i18n="list.plan"></button>
+    </main>
+  </section>
+
+  <section id="screen-devices" class="screen" hidden>
+    <header>
+      <h1 tabindex="-1" data-i18n="devices.title"></h1>
+      <nav><button type="button" data-open="list" data-i18n="list.title"></button></nav>
+    </header>
+    <div class="messages"></div>
+    <main>
+      <form id="rename">
+        <label for="name" class="muted" data-i18n="devices.name"></label>
+        <input id="name" type="text" autocomplete="off" enterkeyhint="done">
+      </form>
+      <ul id="peers" data-i18n-aria-label="devices.peers"></ul>
+    </main>
+    <footer>
+      <button type="button" class="main" data-open="invite" data-i18n="devices.invite"></button>
+      <button type="button" data-open="join" data-i18n="devices.join"></button>
+    </footer>
+  </section>
+
+  <section id="screen-invite" class="screen" hidden>
+    <header>
+      <h1 tabindex="-1" data-i18n="invite.title"></h1>
+      <p id="time-left" class="muted" role="timer"></p>
+    </header>
+    <div class="messages"></div>
+    <main class="centred">
+      <p id="preparing" class="muted" data-i18n="invite.preparing"></p>
+      <div id="qr" role="img" data-i18n-aria-label="invite.code"></div>
+      <p id="expired" data-i18n="invite.expired" hidden></p>
+      <button type="button" id="copy" class="main" data-i18n="invite.copy"></button>
+      <input id="link" type="text" readonly data-i18n-aria-label="invite.link" hidden>
+    </main>
+    <footer>
+      <button type="button" data-open="devices" data-i18n="action.cancel"></button>
+    </footer>
+  </section>
+
+  <section id="screen-join" class="screen" hidden>
+    <header>
+      <h1 tabindex="-1" data-i18n="join.title"></h1>
+    </header>
+    <div class="messages"></div>
+    <main>
+      <video id="viewfinder" muted playsinline hidden></video>
+      <form id="paste">
+        <label for="invite-text" class="muted" data-i18n="join.link"></label>
+        <input id="invite-text" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+               enterkeyhint="done">
+        <button type="submit" class="main" data-i18n="join.submit"></button>
+      </form>
+    </main>
+    <footer>
+      <button type="button" id="paste-instead" data-i18n="join.paste" hidden></button>
+      <button type="button" data-open="devices" data-i18n="action.cancel"></button>
+    </footer>
+  </section>
+
+  <!-- One live region that stays put: the lines above are redrawn on the screen shown. -->
+  <p id="announce" class="sr-only" role="status"></p>
+
+  <dialog id="confirm" aria-labelledby="question">
+    <form method="dialog">
+      <p id="question"></p>
+      <button value="yes" class="main" data-i18n="devices.remove"></button>
+      <button value="no" data-i18n="action.cancel" autofocus></button>
+    </form>
+  </dialog>
+</body>
+</html>
