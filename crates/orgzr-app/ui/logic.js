@@ -48,6 +48,15 @@ export function shortcut({ key, code, metaKey, ctrlKey, altKey, shiftKey }) {
   return COMMAND_KEYS[digit ?? key.toLowerCase()] ?? null;
 }
 
+/** The tooltip of the shortcut on `key`; none on Android, where there is no keyboard to count on. */
+export function shortcutHint(key, { userAgent, platform }) {
+  if (/Android/.test(userAgent)) return "";
+  return (/Mac/.test(platform) ? "⌘" : "Ctrl+") + key;
+}
+
+/** Whether the camera is for what the app shows: joining, while no pairing runs. */
+export const cameraWanted = ({ screen, joining }) => screen === "join" && !joining;
+
 /** Runs tasks one at a time, each once the one before has settled. */
 function serial() {
   let last = Promise.resolve();
@@ -214,8 +223,9 @@ export function createApp({ invoke, listen, confirm }) {
     },
     async pressSync() {
       if (state.syncing) return;
-      if (state.peers.length === 0) await open("devices");
-      else await sync([]);
+      if (state.peers.length > 0) await sync([]);
+      // Elsewhere the user is already in Appareils: opening it again would drop what is there.
+      else if (state.screen === "list") await open("devices");
     },
     async add(text) {
       const item = parseItem(text);

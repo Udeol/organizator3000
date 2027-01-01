@@ -39,7 +39,11 @@ function squareOf(video, context) {
 /** Opens the back camera and shows it in `video`, unless `wanted()` is false by then. */
 export async function openCamera(video, wanted) {
   const stream = await navigator.mediaDevices.getUserMedia(CONSTRAINTS);
-  const close = () => stream.getTracks().forEach((track) => track.stop());
+  const close = () => {
+    stream.getTracks().forEach((track) => track.stop());
+    // Unless a later camera took the element over: its image stays.
+    if (video.srcObject === stream) video.srcObject = null;
+  };
   const context = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
   try {
     // The permission may be answered after the user left, when `video` belongs to a later scan.
@@ -51,5 +55,10 @@ export async function openCamera(video, wanted) {
     close();
     throw error;
   }
-  return { frame: () => squareOf(video, context), close };
+  const frame = () => {
+    // Taken by the system or another app: the last image would be read forever.
+    if (stream.getVideoTracks()[0].readyState === "ended") throw new Error("camera lost");
+    return squareOf(video, context);
+  };
+  return { frame, close };
 }

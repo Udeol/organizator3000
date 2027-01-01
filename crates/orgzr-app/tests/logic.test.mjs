@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { createApp, shortcut } from "../ui/logic.js";
+import { cameraWanted, createApp, shortcut, shortcutHint } from "../ui/logic.js";
 
 const answers = { shop_list: [], peers: [], device: { name: "A", sync_error: null }, invite_cancel: null };
 
@@ -60,4 +60,17 @@ test("a digit shortcut is the key, whatever the layout writes on it", () => {
   assert.equal(press("&", "Digit1"), "list");
   assert.equal(press("é", "Digit2"), "devices");
   assert.equal(press("é", "KeyE"), null);
+});
+
+test("the camera is for the join screen, while no pairing runs", () => {
+  assert.equal(cameraWanted({ screen: "join", joining: false }), true);
+  assert.equal(cameraWanted({ screen: "join", joining: true }), false);
+  assert.equal(cameraWanted({ screen: "devices", joining: false }), false);
+});
+
+test("a tooltip names the key of the system, and Android has none", () => {
+  const hint = (userAgent, platform) => shortcutHint("N", { userAgent, platform });
+  assert.equal(hint("Mozilla/5.0 (Macintosh)", "MacIntel"), "⌘N");
+  assert.equal(hint("Mozilla/5.0 (X11; Linux x86_64)", "Linux x86_64"), "Ctrl+N");
+  assert.equal(hint("Mozilla/5.0 (Linux; Android 16)", "Linux armv8l"), "");
 });
