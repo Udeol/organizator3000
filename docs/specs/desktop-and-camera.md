@@ -63,8 +63,13 @@ export function refused(error); // true for the DOMException names NotAllowedErr
 - One image is read at a time. A failure of `frame` or `read` rejects with that error.
 - The result of a read that ends after the user left is dropped (null).
 
+`ui/viewfinder.js` is the real camera: `openCamera(video, wanted)` is the `open` above. `frame()` throws once the
+video track has ended (`readyState` is `"ended"`): the system or another app took the camera. `close()` also takes
+the image off the screen.
+
 The screen: on Android, Rejoindre un appareil opens the back camera at once. The image is a square in the page, and
-the part read is the part shown. `Coller un lien` replaces it with the field. A refused camera shows
+the part read is the part shown. The camera stops when the app goes to the
+background and opens again when it comes back. It does not open while a pairing runs. `Coller un lien` replaces it with the field. A refused camera shows
 `join.camera_denied`, any other failure `join.camera_failed`; both leave the field to paste.
 
 ### IF-10: Layout on a computer
@@ -79,7 +84,8 @@ columns. Below either, the phone layout is unchanged.
   section is in `--text`, the other in `--muted`; `aria-current="page"` marks it. Ajouter and Rejoindre un
   appareil belong to Appareils.
 - Content, 640 px wide at most. Its header keeps the title; its own navigation and dot are hidden.
-- Courses: the add field is under the title, above the list, and has the focus when the screen opens.
+- Courses: the add field is under the title, above the list; with a mouse or trackpad it has the focus when the screen
+  opens (on a tablet that would open the keyboard).
 - The actions of a screen follow its content, on the same left edge; the confirmation is 480 px wide at most.
 - `×` of an item shows when the pointer is on the line or the focus is in it, only with a mouse or trackpad
   (`@media (hover: hover)`).
@@ -94,11 +100,15 @@ columns. Below either, the phone layout is unchanged.
 | Cmd or Ctrl + S | `"sync"` | same as the sync button |
 | Cmd or Ctrl + 1 | `"list"` | opens Courses |
 | Cmd or Ctrl + 2 | `"devices"` | opens Appareils |
-| Escape | `"back"` | parent screen; nothing on Courses |
+| Escape | `"back"` | parent screen; nothing on Courses; a device name being typed is dropped |
 
-Anything else, or the same keys with Alt or Shift, answers null. The letter may come in upper case (Caps Lock).
+The digits count by their place on the keyboard (`code` is `Digit1`, `Digit2`): a French keyboard writes `&` and `é`
+there. Anything else, or the same keys with Alt or Shift, answers null. The letter may come in upper case (Caps Lock).
 While the confirmation is open, no shortcut acts: Escape closes it. The sidebar entries and the add field say
-their shortcut in a tooltip (`title`), with `⌘` on a Mac and `Ctrl+` elsewhere.
+their shortcut in a tooltip (`title`), with `⌘` on a Mac and `Ctrl+` elsewhere; no tooltip on Android. An entry of the sidebar already shown does nothing when clicked: its message stays.
+
+Sync without any paired device (button or shortcut) opens Appareils from Courses only: elsewhere the user is already
+there, and opening it again would drop a name being typed or an invite being shown.
 
 ## Acceptance criteria
 
@@ -122,6 +132,14 @@ Scan loop (`crates/orgzr-app/tests/acceptance_camera.test.mjs`)
 Shortcuts (`crates/orgzr-app/tests/acceptance_desktop.test.mjs`)
 - AC-62: `shortcut` answers as the table of IF-11, for Cmd and for Ctrl, for `n` and `N`; null for a bare `n`, for
   Cmd+Shift+N, Cmd+Alt+S, Cmd+Escape and Cmd+P.
+- AC-65: given no paired device and the screen devices, invite or join, when sync is pressed, then the screen stays and
+  no command is invoked; from the list, devices opens as before.
+
+Camera of the page (`crates/orgzr-app/tests/acceptance_camera.test.mjs`, with a fake `navigator.mediaDevices`, `document`
+and `video`)
+- AC-66: given an open camera whose video track has ended, when `frame()` is called, then it throws.
+- AC-67: given an open camera, when `close()` is called, then its tracks are stopped and `video.srcObject` is null; when
+  `video` already shows the stream of a later camera, that stream stays.
 
 Build (`crates/orgzr-app/tests/acceptance_desktop.test.mjs`, reading the files)
 - AC-63: the window of `tauri.conf.json` is 960 x 680, at least 720 x 480.
@@ -136,6 +154,8 @@ Build (`crates/orgzr-app/tests/acceptance_desktop.test.mjs`, reading the files)
 | EC-14: no camera, or used by another app | `join.camera_failed`, field to paste | AC-60, AC-61 |
 | EC-15: another app's QR code | read, then refused by `join` (`error.invalid_invite`) | AC-31 |
 | EC-16: screen left while the camera opens | camera closed as soon as it opens | AC-59 |
+| EC-18: camera taken by the system or another app during a scan | `join.camera_failed`, field to paste | AC-60, AC-66 |
+| EC-19: app in the background during a scan | camera stopped, opened again on return | OT-10 |
 | EC-17: phone turned on its side | phone layout: less than 480 px high | OT-9 |
 
 ## Decisions
@@ -158,7 +178,7 @@ Build (`crates/orgzr-app/tests/acceptance_desktop.test.mjs`, reading the files)
 
 - OT-9: the look, checked by the architect on rendered screens at 960 x 680, 720 x 480, 390 x 844 and 844 x 390.
 - OT-10: the camera in the release build, on an emulator with and without Google services: opening, reading a code,
-  refusing, leaving. The real phone is checked by the user.
+  refusing, leaving, going to the home screen and back. The real phone is checked by the user.
 
 ## Open questions
 
