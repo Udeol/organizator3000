@@ -171,6 +171,8 @@ visible again.
   They are emptied by a press of sync and when Courses is left, not by an edit.
 - `messages` after a press: one line per device that needs an action as before, then `sync.up_to_date` for the devices
   received without a shopping change. An automatic reception writes the same lines without `sync.up_to_date`.
+  A reception replaces only the lines of the devices it received and `sync.up_to_date`: any other message stays. The
+  same line is never there twice.
   An unreachable device already received gives `sync.unreachable_since`, with `params.received_at` in milliseconds.
 - `peers` is read again after each reception.
 
@@ -285,6 +287,9 @@ Page (`crates/orgzr-app/tests/acceptance_ui.test.mjs`)
   them as IF-16 says; a press of sync or leaving Courses empties them.
 - AC-98: after an automatic reception there is no `sync.up_to_date` line; an unreachable device gives
   `sync.unreachable_since` with its time, or `sync.unreachable` if it was never received.
+- AC-104: in automatic, given the line of an unreachable device A, when B is received after a `peer_changed`, then the line
+  of A is still there; when A is received with `ok`, it goes. Given a reception that fails twice as a whole, its error is
+  there once.
 - AC-99: `describeChanges` names 3 changes, with a null `detail`, and counts 4 with their detail, in French and English.
 - AC-100: `when` gives the time alone for the same day, the date and the time for the day before, in French and English.
 - AC-101: `setSetting` sends both settings, shows the answer, and keeps the old ones with a message on an error;
