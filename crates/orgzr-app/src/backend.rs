@@ -13,7 +13,7 @@ use orgzr_net::{Event, Identity, Invite, Node, Options, Reach, SharedCore, key_p
 use qrcode::render::svg;
 use qrcode::{EcLevel, QrCode};
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::AppError;
@@ -118,8 +118,9 @@ pub struct Settings {
 struct Network {
     node: Arc<Node>,
     serving: JoinHandle<()>,
-    /// Sent to when there is something new to announce.
-    edited: watch::Sender<()>,
+    /// Sent to when there is something new to announce: the device it was received from, or
+    /// `None` for an edit made here.
+    news: mpsc::UnboundedSender<Option<Id>>,
     announcing: JoinHandle<()>,
 }
 
@@ -172,7 +173,7 @@ impl Backend {
         core.shopz()
             .add(NewItem::new(name, quantity))
             .map_err(CoreError::from)?;
-        self.announce();
+        self.announce(None);
         items(&mut core)
     }
 
@@ -180,7 +181,7 @@ impl Backend {
         let id = parse_id(id)?;
         let mut core = self.core();
         core.shopz().set_checked(id, checked).map_err(item_error)?;
-        self.announce();
+        self.announce(None);
         items(&mut core)
     }
 
@@ -188,14 +189,14 @@ impl Backend {
         let id = parse_id(id)?;
         let mut core = self.core();
         core.shopz().remove(id).map_err(item_error)?;
-        self.announce();
+        self.announce(None);
         items(&mut core)
     }
 
     pub fn shop_clear_checked(&self) -> Result<Vec<ItemView>, AppError> {
         let mut core = self.core();
         core.shopz().clear_checked().map_err(CoreError::from)?;
-        self.announce();
+        self.announce(None);
         items(&mut core)
     }
 
@@ -208,7 +209,7 @@ impl Backend {
             .map_err(CoreError::from)?
             .ok_or(AppError::new("no_plan"))?;
         let report = core.plan_to_shopping(plan.id)?;
-        self.announce();
+        self.announce(None);
         Ok(ImportView {
             added: report.added.len(),
             skipped: report.skipped,
@@ -285,7 +286,10 @@ impl Backend {
                 .receive_from(peer.device_id, None, &[], strategies.clone())
                 .await;
             let (status, changes) = match received {
-                Ok(report) => (status_of(&report.merge), self.received(&report.merge)?),
+                Ok(report) => (
+                    status_of(&report.merge),
+                    self.received(peer.device_id, &report.merge)?,
+                ),
                 Err(e) => (AppError::from(e).code(), Vec::new()),
             };
             views.push(SyncView {
@@ -300,10 +304,10 @@ impl Backend {
     }
 
     /// Tells the screen, and the other devices if anything changed; names the changed items.
-    fn received(&self, merge: &MergeReport) -> Result<Vec<ChangeView>, AppError> {
+    fn received(&self, source: Id, merge: &MergeReport) -> Result<Vec<ChangeView>, AppError> {
         (self.on_event)(AppEvent::DataChanged);
         if merge.plugs.iter().any(|p| !p.changes.is_empty()) {
-            self.announce();
+            self.announce(Some(source));
         }
         let mut core = self.core();
         merge
@@ -344,9 +348,10 @@ impl Backend {
     }
 
     /// Never waits: the announcement is made by its own task.
-    fn announce(&self) {
+    fn announce(&self, source: Option<Id>) {
         if let Ok(network) = &self.network {
-            network.edited.send_replace(());
+            // Only refused once the announcing task is gone, with the backend.
+            let _ = network.news.send(source);
         }
     }
 
@@ -384,7 +389,7 @@ async fn serve(
 ) -> Result<Network, AppError> {
     let id = Identity::load_or_create(&key_path(db))?;
     let node = Arc::new(Node::start(core.clone(), &id, reach, options).await?);
-    let (edited, seen) = watch::channel(());
+    let (news, seen) = mpsc::unbounded_channel();
     let announcing = tokio::spawn(announcing(node.clone(), core, seen));
     let serving = node.clone();
     let serving = tokio::spawn(async move {
@@ -403,21 +408,26 @@ async fn serve(
     Ok(Network {
         node,
         serving,
-        edited,
+        news,
         announcing,
     })
 }
 
-/// Tells every paired device, all at once, each time there is something new. A device that
+/// Tells the paired devices, all at once, each time there is something new. A device that
 /// cannot be reached is ignored.
-async fn announcing(node: Arc<Node>, core: SharedCore, mut edited: watch::Receiver<()>) {
+async fn announcing(
+    node: Arc<Node>,
+    core: SharedCore,
+    mut news: mpsc::UnboundedReceiver<Option<Id>>,
+) {
     let mut calls = JoinSet::new();
-    while burst(&mut edited).await {
+    while let Some(spared) = burst(&mut news).await {
         let core = core.clone();
         let peers = tokio::task::spawn_blocking(move || {
             trusted(&core.lock().unwrap_or_else(PoisonError::into_inner))
         });
-        for peer in peers.await.ok().and_then(Result::ok).unwrap_or_default() {
+        let peers = peers.await.ok().and_then(Result::ok).unwrap_or_default();
+        for peer in peers.into_iter().filter(|p| Some(p.device_id) != spared) {
             let node = node.clone();
             calls.spawn(async move { node.announce(peer.device_id, None).await });
         }
@@ -425,15 +435,15 @@ async fn announcing(node: Arc<Node>, core: SharedCore, mut edited: watch::Receiv
     }
 }
 
-/// Resolves `QUIET` after the next trigger, the triggers sent meanwhile included. False when no
-/// more can come.
-async fn burst(edited: &mut watch::Receiver<()>) -> bool {
-    if edited.changed().await.is_err() {
-        return false;
-    }
+/// Resolves `QUIET` after the next news, what came meanwhile included. Gives the device not to
+/// tell: the one everything was received from, if one alone. `None` when no more can come.
+async fn burst(news: &mut mpsc::UnboundedReceiver<Option<Id>>) -> Option<Option<Id>> {
+    let mut spared = news.recv().await?;
     tokio::time::sleep(QUIET).await;
-    edited.mark_unchanged();
-    true
+    while let Ok(source) = news.try_recv() {
+        spared = spared.filter(|&id| source == Some(id));
+    }
+    Some(spared)
 }
 
 fn items(core: &mut Core) -> Result<Vec<ItemView>, AppError> {
@@ -509,21 +519,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn triggers_within_a_second_are_one_burst() {
-        let (trigger, mut seen) = watch::channel(());
-        trigger.send_replace(());
-        trigger.send_replace(());
+    async fn news_within_a_second_are_one_burst() {
+        let (news, mut seen) = mpsc::unbounded_channel();
+        news.send(None).unwrap();
+        news.send(None).unwrap();
         let start = tokio::time::Instant::now();
-        assert!(burst(&mut seen).await);
+        assert_eq!(burst(&mut seen).await, Some(None));
         assert!(start.elapsed() >= QUIET);
 
         let again = tokio::time::timeout(2 * QUIET, burst(&mut seen)).await;
-        assert!(
-            again.is_err(),
-            "the second trigger was announced on its own"
-        );
+        assert!(again.is_err(), "the second news was announced on its own");
 
-        drop(trigger);
-        assert!(!burst(&mut seen).await);
+        drop(news);
+        assert_eq!(burst(&mut seen).await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_source_is_spared_only_if_the_burst_holds_nothing_else() {
+        let (a, b) = (Id::new(), Id::new());
+        for (burst_of, spared) in [
+            (vec![Some(a)], Some(a)),
+            (vec![Some(a), Some(a)], Some(a)),
+            (vec![Some(a), None], None),
+            (vec![None, Some(a)], None),
+            (vec![Some(a), Some(b)], None),
+        ] {
+            let (news, mut seen) = mpsc::unbounded_channel();
+            for source in &burst_of {
+                news.send(*source).unwrap();
+            }
+            assert_eq!(burst(&mut seen).await, Some(spared), "{burst_of:?}");
+        }
     }
 }
