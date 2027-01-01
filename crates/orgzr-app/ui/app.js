@@ -1,7 +1,9 @@
 // Draws the state of logic.js and forwards what the user does. No rule of the app lives here.
+import { refused, scan } from "./camera.js";
 import { createApp, pickLanguage, translate } from "./logic.js";
+import { openCamera } from "./viewfinder.js";
 
-const { core, event, app: tauriApp, barcodeScanner: scanner } = window.__TAURI__;
+const { core, event, app: tauriApp } = window.__TAURI__;
 const language = pickLanguage(navigator.language);
 const texts = await (await fetch(`i18n/${language}.json`)).json();
 const t = (key, params) => translate(texts, key, params);
@@ -11,7 +13,6 @@ const app = createApp({ invoke: core.invoke, listen: event.listen, confirm: ask 
 const dates = new Intl.DateTimeFormat(language, { dateStyle: "medium" });
 // What is on screen, to redraw only what changed: a redraw loses the focus and the selection.
 const drawn = {};
-let scanning = false;
 let ticking;
 
 function element(tag, props, ...children) {
@@ -134,46 +135,53 @@ function drawInvite({ invite }) {
   countDown();
 }
 
-async function scan() {
-  try {
-    if ((await scanner.requestPermissions()) !== "granted") {
-      app.notice("join.camera_denied");
-    } else if (app.state.screen === "join") {
-      await readCode();
-    }
-  } catch (error) {
-    if (!String(error).includes("cancelled")) app.notice("join.camera_failed");
-  }
-}
+// Each scan has its number: leaving the camera moves on, and the older scan closes it.
+let scanNumber = 0;
+const pause = () => new Promise((resolve) => setTimeout(resolve, 100));
 
-// The camera shows behind the page, which turns transparent for as long as it reads.
-async function readCode() {
-  setScanning(true);
-  try {
-    const { content } = await scanner.scan({ windowed: true, formats: ["QR_CODE"] });
-    setScanning(false);
-    await app.join(content);
-  } finally {
-    setScanning(false);
-  }
-}
-
-function setScanning(on) {
-  scanning = on;
-  document.body.classList.toggle("scanning", on);
+function showCamera(on) {
+  $("viewfinder").hidden = !on;
   $("paste").hidden = on;
   $("paste-instead").hidden = !on;
+}
+
+function stopScan() {
+  scanNumber += 1;
+  showCamera(false);
+}
+
+async function scanInvite() {
+  const mine = ++scanNumber;
+  const wanted = () => mine === scanNumber;
+  showCamera(true);
+  let text;
+  try {
+    text = await scan({
+      open: () => openCamera($("viewfinder"), wanted),
+      read: (image) => core.invoke("read_code", image),
+      pause,
+      wanted,
+    });
+  } catch (error) {
+    if (!wanted()) return;
+    showCamera(false);
+    app.notice(refused(error) ? "join.camera_denied" : "join.camera_failed");
+    return;
+  }
+  if (text === null) return;
+  showCamera(false);
+  await app.join(text);
 }
 
 function arrive(screen) {
   for (const section of document.querySelectorAll(".screen")) {
     section.hidden = section.id !== `screen-${screen}`;
   }
-  if (scanning) scanner.cancel();
+  stopScan();
   $(`screen-${screen}`).querySelector("h1").focus();
   if (screen !== "join") return;
   $("invite-text").value = "";
-  if (scanner) scan();
+  if (android) scanInvite();
 }
 
 function render(state) {
@@ -261,7 +269,7 @@ $("sync").addEventListener("click", () => app.pressSync());
 $("clear").addEventListener("click", () => app.clearChecked());
 $("from-plan").addEventListener("click", () => app.addFromPlan());
 $("copy").addEventListener("click", copyLink);
-$("paste-instead").addEventListener("click", () => scanner.cancel());
+$("paste-instead").addEventListener("click", stopScan);
 onSubmit("add", add);
 onSubmit("rename", () => $("name").blur());
 $("name").addEventListener("change", rename);

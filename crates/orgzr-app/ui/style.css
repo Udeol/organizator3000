@@ -184,7 +184,11 @@ dialog::backdrop { background: var(--bg); opacity: 0.9; }
 
 dialog button { margin-right: 16px; }
 
-/* The camera preview is behind the page. */
-html:has(body.scanning), body.scanning { background: transparent; }
-body.scanning main { visibility: hidden; }
-body.scanning header, body.scanning footer, body.scanning .messages { background: var(--bg); }
+/* A square: the part of the camera image that is read. */
+#viewfinder {
+  display: block;
+  width: min(100% - 40px, 60vh);
+  aspect-ratio: 1;
+  margin: 0 auto 16px;
+  object-fit: cover;
+}

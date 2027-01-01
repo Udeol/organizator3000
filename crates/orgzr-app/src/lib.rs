@@ -155,8 +155,6 @@ fn start_backend(app: &tauri::App) -> Result<Backend, AppError> {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            #[cfg(mobile)]
-            app.handle().plugin(tauri_plugin_barcode_scanner::init())?;
             let backend = start_backend(app);
             app.manage(AppState(backend));
             // Built here, not by Tauri before `setup`: on Android a command from the page

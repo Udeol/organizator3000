@@ -263,6 +263,7 @@ Text keys: `error.<code>` for each code. The UI names its keys only as literals:
 
 QR code drawn by the `qrcode` crate as SVG. Scanning by `tauri-plugin-barcode-scanner`, compiled and allowed on
 mobile only.
+(Replaced: see `docs/specs/desktop-and-camera.md`, IF-8 and IF-9.)
 
 ### IF-7: Builds
 
