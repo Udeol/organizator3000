@@ -37,7 +37,9 @@ listed under "Replaced criteria".
 
 ### IF-12: Merge rule (core)
 
-For a column written differently on the two sides, `Strategy::Merge` takes the most recent write (`Clock::newer_than`).
+For a column written differently on the two sides, `Strategy::Merge` takes the most recent write: the
+greatest (`ts`, device id, value). The value settles the case of a local edit whose stamp equals that of a value written
+again (see below): without it, two of the random runs of AC-70 never agreed.
 This is safe with clocks that drift: a local edit is always stamped after the value it replaces.
 
 An edit beats a deletion, whichever came last: a row deleted on one side stays alive when the other side holds, in another
@@ -52,7 +54,7 @@ When the side taken is not the most recent write (a row kept alive, a preferred 
 clock `{ ts: <ts of the other write> + 1, device: <device of the write taken> }`, no origin, and the row's `updated_at`
 is at least that `ts`. Both sides of a two-way file sync compute the same clock.
 
-`Strategy::Mirror` is unchanged.
+`Strategy::Mirror` is unchanged: it copies the clocks of its reference and writes nothing again.
 
 `PeerMarks.local_seq`, `Snapshot.ack` and `MergeOptions.acked_seq` are removed, as nothing reads them. The column
 `_orgzr_peers.local_seq` stays, written as -1: no migration. `sync::FORMAT` becomes 2.
