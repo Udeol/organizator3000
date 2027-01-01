@@ -1015,6 +1015,33 @@ for (const [mode, settings] of [["manual", MANUAL], ["automatic", AUTO]]) {
   });
 }
 
+test("ac_104_a_reception_of_another_device_keeps_the_line_of_an_unreachable_one", async () => {
+  const run = await launch({
+    settings: AUTO,
+    peers: [BOB, CAROL],
+    sync_now: answering([view(BOB, "unreachable", [], null), view(CAROL)]),
+  });
+  assert.deepEqual(run.lines(), [UNREACHABLE("Bob")]);
+
+  await peerChanged(run, CAROL);
+  assert.deepEqual(asked(run), ["all", CAROL.id]);
+  assert.deepEqual(run.lines(), [UNREACHABLE("Bob")]);
+
+  run.answers.sync_now = [view(BOB)];
+  await peerChanged(run, BOB);
+  assert.deepEqual(asked(run), ["all", CAROL.id, BOB.id]);
+  assert.deepEqual(run.lines(), []);
+});
+
+test("ac_104_a_reception_that_fails_twice_as_a_whole_says_so_once", async () => {
+  const run = await launch({ settings: AUTO, peers: [BOB], sync_now: [view(BOB)] });
+  run.answers.sync_now = fail("database");
+  await peerChanged(run, BOB);
+  await peerChanged(run, BOB);
+  assert.equal(run.sent("sync_now").length, 3);
+  assert.deepEqual(keys(run), ["error.database"]);
+});
+
 test("test_if16_peers_is_read_again_after_each_reception", async () => {
   const run = await launch({ peers: [BOB], sync_now: [view(BOB)] });
   run.answers.peers = [{ ...BOB, received_at: AT }];
@@ -1143,6 +1170,44 @@ test("ac_101_the_comma_shortcut_opens_settings", async () => {
   assert.equal(shortcut({ key: ",", code: "Comma", ctrlKey: true }), "settings");
   assert.equal(shortcut({ key: ",", code: "Comma" }), null);
 });
+
+const LABELS = { auto_sync: false, sidebar_labels: true };
+
+test("ac_106_settings_that_failed_to_load_are_loaded_before_one_is_set", async () => {
+  const run = await launch({ settings: fail("database") });
+  run.answers.settings = LABELS;
+  await setSetting(run, "auto_sync", true);
+  assert.deepEqual(run.sent("set_settings").map((c) => c.args), [
+    { settings: { auto_sync: true, sidebar_labels: true } },
+  ]);
+  assert.deepEqual(run.app.state.settings, { auto_sync: true, sidebar_labels: true });
+});
+
+test("ac_106_nothing_is_set_while_the_settings_cannot_be_loaded", async () => {
+  const run = await launch({ settings: fail("database") });
+  await setSetting(run, "auto_sync", true);
+  assert.equal(run.sent("settings").length, 2, "the settings are not loaded again");
+  assert.equal(run.sent("set_settings").length, 0);
+});
+
+// Pairing again may or may not give the device a new `paired_at`.
+for (const [how, paired_at] of [["the_same_date", BOB.paired_at], ["a_new_date", 5]]) {
+  test(`ac_107_a_pairing_with_the_device_being_received_leaves_a_hollow_dot_with_${how}`, async () => {
+    const sync = held();
+    const run = await launch({ peers: [BOB], sync_now: sync.answer });
+    const syncing = run.app.pressSync();
+    await settle();
+
+    run.answers.peers = [{ ...BOB, paired_at }];
+    await run.emit("paired", { name: BOB.name });
+    sync.calls[0].resolve([view(BOB)]);
+    await syncing;
+    await settle();
+
+    assert.equal(run.app.state.syncing, false);
+    assert.equal(run.app.state.synced, false);
+  });
+}
 
 for (const [mode, settings] of [["manual", MANUAL], ["automatic", AUTO]]) {
   test(`ac_102_in_${mode}_the_changes_of_one_and_the_line_of_the_other_are_shown`, async () => {

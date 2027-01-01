@@ -1,14 +1,15 @@
 //! spec: docs/specs/receive-sync.md
-//! AC-68 to AC-73: the merge rule when a device only receives. "B receives A": B merges an export
+//! AC-68 to AC-73, AC-105 and AC-108: the merge rule when a device only receives. "B receives A": B merges an export
 //! of A, and A is not touched.
 
 use std::collections::BTreeMap;
 
+use orgzr_core::kit::rusqlite::Connection;
 use orgzr_core::kit::{Id, now_ms};
 use orgzr_core::shopz::{Item, NewItem, ShopzError};
 use orgzr_core::sync::{Change, RowChange, SqlValue};
 use orgzr_core::taskz::{NewTask, TaskPatch};
-use orgzr_core::{Core, MergeOptions, MergeReport, Strategy};
+use orgzr_core::{Core, CoreError, MergeOptions, MergeReport, Strategy};
 
 // --- Helpers ---
 
@@ -420,4 +421,106 @@ fn if12_an_item_keeps_its_name_once_removed() {
         matches!(unknown, Err(ShopzError::ItemNotFound(..))),
         "{unknown:?}"
     );
+}
+
+// --- AC-105 ---
+
+/// Merges into a new device an export of another one holding "milk", with one clock at `ts`.
+/// Returns the result with the receiving device's export before and after.
+fn merge_with_a_clock_at(ts: i64) -> (Result<MergeReport, CoreError>, String, String, Core) {
+    let (mut a, mut b) = (core(), core());
+    add(&mut a, "milk");
+    add(&mut b, "bread");
+    let mut snapshot = a.export(&[]).unwrap();
+    let row = snapshot
+        .plugs
+        .iter_mut()
+        .flat_map(|plug| &mut plug.tables)
+        .find(|table| table.name == "shopping_item")
+        .and_then(|table| table.rows.first_mut())
+        .expect("control: the item");
+    row.clocks[0].ts = ts;
+    let before = b.export(&[]).unwrap().to_json().unwrap();
+    let options = MergeOptions {
+        strategies: strategies(Strategy::Merge),
+    };
+    let result = b.merge(&snapshot, &options);
+    let after = b.export(&[]).unwrap().to_json().unwrap();
+    (result, before, after, b)
+}
+
+#[test]
+fn ac105_a_clock_out_of_range_refuses_the_whole_snapshot() {
+    for ts in [i64::MAX, (1 << 53) + 1, -1] {
+        let (result, before, after, _) = merge_with_a_clock_at(ts);
+
+        assert!(
+            matches!(result, Err(CoreError::Snapshot(_))),
+            "{ts}: {result:?}"
+        );
+        assert_eq!(after, before, "{ts}");
+    }
+}
+
+#[test]
+fn ac105_a_clock_at_the_limit_is_merged() {
+    let (result, _, _, mut b) = merge_with_a_clock_at(1 << 53);
+
+    result.unwrap();
+    assert_eq!(list(&mut b), [entry("bread", false), entry("milk", false)]);
+}
+
+// --- AC-108 ---
+
+/// Writes in `_orgzr_peers.local_seq` what 0.1.1 wrote: the local sequence number.
+fn as_0_1_1_left_it(path: &std::path::Path) {
+    let conn = Connection::open(path).unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE _orgzr_peers SET local_seq = (SELECT MAX(seq) FROM _orgzr_clock)",
+            [],
+        )
+        .unwrap();
+    assert!(changed > 0, "control: no peer row");
+    let unused: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM _orgzr_peers WHERE local_seq = -1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(unused, 0, "control");
+}
+
+#[test]
+fn ac108_a_database_of_0_1_1_still_receives_deletions_and_additions() {
+    for a_receives_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (path_a, path_b) = (dir.path().join("a.db"), dir.path().join("b.db"));
+        let milk = {
+            let mut a = Core::open(&path_a).unwrap();
+            let mut b = Core::open(&path_b).unwrap();
+            let milk = add(&mut a, "milk");
+            receive(&mut b, &a);
+            receive(&mut a, &b);
+            milk
+        };
+        as_0_1_1_left_it(&path_a);
+        as_0_1_1_left_it(&path_b);
+        let mut a = Core::open(&path_a).unwrap();
+        let mut b = Core::open(&path_b).unwrap();
+        a.shopz().remove(milk).unwrap();
+        add(&mut b, "eggs");
+
+        if a_receives_first {
+            receive(&mut a, &b);
+            receive(&mut b, &a);
+        } else {
+            receive(&mut b, &a);
+            receive(&mut a, &b);
+        }
+
+        assert_eq!(list(&mut a), [entry("eggs", false)], "{a_receives_first}");
+        assert_eq!(list(&mut b), [entry("eggs", false)], "{a_receives_first}");
+    }
 }

@@ -866,6 +866,45 @@ async fn ac89_a_reception_that_changed_something_is_announced_to_the_others() {
     assert!(c.peer_changes_during(left).await.is_empty());
 }
 
+// --- AC-109 ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ac109_a_reception_is_not_announced_to_the_device_it_came_from() {
+    let mut a = app("Alice").await;
+    let mut b = app("Bob").await;
+    let mut c = app("Carol").await;
+    pair(&mut b, &a).await;
+    pair(&mut b, &c).await;
+    let (alice, bob) = (b.peer_id("Alice"), c.peer_id("Bob"));
+    a.add("eggs");
+    // Alice's own edit is announced to Bob: past this, Bob has nothing of his own to say.
+    b.wait_for(Seen::PeerChanged(alice.clone())).await;
+    assert!(
+        c.peer_changes_during(Duration::from_secs(2))
+            .await
+            .is_empty(),
+        "control: nothing to announce yet"
+    );
+    a.forget_events();
+
+    let start = tokio::time::Instant::now();
+    assert_eq!(b.receive(Some(&alice)).await[0]["status"], "ok");
+    assert_eq!(b.items(), ["eggs"], "control: the reception changed Bob");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        c.wait_for(Seen::PeerChanged(bob.clone())),
+    )
+    .await
+    .expect("Carol is not told");
+    let left = Duration::from_secs(3).saturating_sub(start.elapsed());
+
+    let told = a.peer_changes_during(left).await;
+    assert!(
+        told.is_empty(),
+        "Alice is told of her own changes: {told:?}"
+    );
+}
+
 // --- AC-90 ---
 
 #[tokio::test(flavor = "multi_thread")]
