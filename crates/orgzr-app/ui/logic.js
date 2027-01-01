@@ -17,27 +17,88 @@ const STATUS_LINES = {
 
 const errorLine = (error) => ({ key: `error.${error?.code ?? "io"}`, params: {} });
 
-/** One line per device that needs an action, in the given order, then those up to date. */
-function syncLines(statuses) {
+// A device never received has no date to give.
+function statusLine({ name, status, received_at }) {
+  if (status === "unreachable" && received_at) {
+    return { key: "sync.unreachable_since", params: { name, received_at } };
+  }
+  return { key: STATUS_LINES[status]?.key ?? `error.${status}`, params: { name } };
+}
+
+/**
+ * One line per device that needs an action, in the given order. After a press, then those that had
+ * nothing new.
+ */
+function syncLines(statuses, pressed) {
   const lines = statuses
     .filter(({ status }) => status !== "ok")
-    .map(({ name, status }) => ({
-      key: STATUS_LINES[status]?.key ?? `error.${status}`,
-      params: { name },
-    }))
+    .map(statusLine)
     // The version line names no device: it is said once.
     .filter(({ key }, i, all) => key !== "sync.version" || all.findIndex((l) => l.key === key) === i);
-  const upToDate = statuses.filter(({ status }) => status === "ok").map(({ name }) => name);
-  if (upToDate.length) {
+  const upToDate = statuses
+    .filter(({ status, changes = [] }) => status === "ok" && changes.length === 0)
+    .map(({ name }) => name);
+  if (pressed && upToDate.length) {
     lines.push({ key: "sync.up_to_date", params: { names: upToDate.join(", ") } });
   }
   return lines;
 }
 
-// Where `back` leads; the list has no parent.
-const PARENTS = { devices: "list", invite: "devices", join: "devices" };
+// An item changed again keeps its last change; one that was new stays new.
+function addChanges(earlier, later) {
+  const items = new Map(earlier.map((item) => [item.id, item]));
+  for (const item of later) {
+    const stillNew = item.change === "updated" && items.get(item.id)?.change === "added";
+    items.set(item.id, stillNew ? { ...item, change: "added" } : item);
+  }
+  return [...items.values()];
+}
 
-const COMMAND_KEYS = { n: "add", s: "sync", 1: "list", 2: "devices" };
+/** `received` with what `statuses` changed, one entry per device, in the order of the pairings. */
+function addReceived(received, statuses, peers) {
+  const entries = new Map(received.map((entry) => [entry.id, entry]));
+  for (const { id, name, changes = [] } of statuses) {
+    if (changes.length === 0) continue;
+    entries.set(id, { id, name, changes: addChanges(entries.get(id)?.changes ?? [], changes) });
+  }
+  return peers.flatMap(({ id }) => entries.get(id) ?? []);
+}
+
+// In the order they are said.
+const CHANGE_GROUPS = [
+  { change: "added", key: "changes.added" },
+  { change: "updated", key: "changes.updated" },
+  { change: "removed", key: "changes.removed" },
+];
+
+// Above this, a line counts the changes and keeps the names for its detail.
+const NAMED_CHANGES = 3;
+
+/** What a device changed. `detail` is null up to 3 changes: `summary` then names them all. */
+export function describeChanges({ name, changes }, t) {
+  const groups = CHANGE_GROUPS.map(({ change, key }) => {
+    const names = changes.filter((item) => item.change === change).map((item) => item.name);
+    return names.length ? t(key, { names: names.join(", ") }) : "";
+  })
+    .filter(Boolean)
+    .join(t("changes.separator"));
+  const counted = changes.length > NAMED_CHANGES;
+  const said = counted ? t("changes.count", { count: changes.length }) : groups;
+  return { summary: t("changes.line", { name, changes: said }), detail: counted ? groups : null };
+}
+
+/** The time for the same local day as `now`, else the date and that time. */
+export function when(ms, now, language) {
+  const sameDay = new Date(ms).toDateString() === new Date(now).toDateString();
+  const day = sameDay ? {} : { day: "numeric", month: "short" };
+  const options = { ...day, hour: "2-digit", minute: "2-digit" };
+  return new Intl.DateTimeFormat(language, options).format(ms);
+}
+
+// Where `back` leads; the list has no parent.
+const PARENTS = { devices: "list", settings: "devices", invite: "devices", join: "devices" };
+
+const COMMAND_KEYS = { n: "add", s: "sync", 1: "list", 2: "devices", ",": "settings" };
 
 /** The action of a keyboard event (IF-11), or null. */
 export function shortcut({ key, code, metaKey, ctrlKey, altKey, shiftKey }) {
@@ -76,23 +137,33 @@ export function createApp({ invoke, listen, confirm }) {
     peers: [],
     device: { name: "", sync_error: null },
     invite: null,
+    settings: { auto_sync: false, sidebar_labels: false },
+    // What the other devices changed here, until it is seen.
+    received: [],
     syncing: false,
-    // Every device was reached and nothing was edited here since.
+    // Every paired device was received and has announced nothing since.
     synced: false,
     joining: false,
     messages: [],
   };
   let changed = () => {};
-  let edits = 0;
   let invites = 0;
-  let running = Promise.resolve();
+  // The devices whose last reception is still all they have, by id.
+  const fresh = new Set();
+  // Those that announced something since the running reception started: it may have missed it.
+  const late = new Set();
+  // The devices still to receive from, by id; `undefined` stands for all of them.
+  const asked = new Set();
   // Each list command answers with the whole list: in order, no older answer comes last.
   const listTurn = serial();
   // One invite at a time on the node: the previous one is cancelled before the next is made.
   const inviteTurn = serial();
+  // Each change of a setting sends both: one at a time, so that none undoes the other.
+  const settingsTurn = serial();
 
   function set(patch) {
     Object.assign(state, patch);
+    state.synced = state.peers.length > 0 && state.peers.every(({ id }) => fresh.has(id));
     changed(state);
   }
 
@@ -120,41 +191,71 @@ export function createApp({ invoke, listen, confirm }) {
   const loadItems = () => load("items", "shop_list");
   const loadPeers = () => load("peers", "peers");
   const loadDevice = () => load("device", "device");
-
-  function edited(items) {
-    edits += 1;
-    set({ items, synced: false });
-  }
+  const loadSettings = () => load("settings", "settings");
 
   async function edit(command, args) {
     say();
     const items = await call(command, args);
-    if (items) edited(items);
+    if (items) set({ items });
     return Boolean(items);
   }
 
   // A pairing announced during a sync stays above its result.
   const pairings = () => state.messages.filter((line) => line.key === "pair.done");
 
-  async function runSync() {
-    const before = edits;
+  /** One reception, from the device `id`, or from all of them. */
+  async function receiveFrom(id, pressed) {
+    late.clear();
+    let statuses;
     try {
-      const statuses = await invoke("sync_now");
-      const reached = statuses.every(({ status }) => status === "ok");
-      set({
-        syncing: false,
-        synced: reached && edits === before,
-        messages: [...pairings(), ...syncLines(statuses)],
-      });
+      statuses = await invoke("sync_now", id ? { id } : undefined);
     } catch (error) {
-      set({ syncing: false, synced: false, messages: [...pairings(), errorLine(error)] });
+      if (id) fresh.delete(id);
+      else fresh.clear();
+      set({ messages: [...pairings(), errorLine(error)] });
+      return;
     }
+    for (const view of statuses) {
+      if (view.status === "ok" && !late.has(view.id)) fresh.add(view.id);
+      else fresh.delete(view.id);
+    }
+    await loadPeers();
+    set({
+      received: addReceived(state.received, statuses, state.peers),
+      messages: [...pairings(), ...syncLines(statuses, pressed)],
+    });
   }
 
-  function sync(messages) {
-    set({ syncing: true, messages });
-    running = runSync();
-    return running;
+  function nextAsked() {
+    const id = asked.has(undefined) ? undefined : asked.values().next().value;
+    if (id === undefined) asked.clear();
+    else asked.delete(id);
+    return id;
+  }
+
+  /** Never two receptions at a time: what is asked during one is received after it. */
+  async function receive(id, { pressed = false } = {}) {
+    asked.add(id);
+    if (state.syncing) return;
+    set({ syncing: true });
+    while (asked.size) {
+      await receiveFrom(nextAsked(), pressed);
+      pressed = false;
+      // Turned to manual meanwhile: what waits was not asked by a press.
+      if (!state.settings.auto_sync) asked.clear();
+    }
+    set({ syncing: false });
+  }
+
+  function receiveAll() {
+    if (state.settings.auto_sync && state.peers.length > 0) receive();
+  }
+
+  function onPeerChanged({ payload }) {
+    fresh.delete(payload.id);
+    late.add(payload.id);
+    set({});
+    if (state.settings.auto_sync) receive(payload.id);
   }
 
   async function showDevices() {
@@ -181,17 +282,18 @@ export function createApp({ invoke, listen, confirm }) {
 
   async function open(screen) {
     const leftOpen = screen !== "invite" && state.invite;
-    set({ screen, invite: null, messages: [] });
+    const leftList = state.screen === "list" && screen !== "list";
+    set({ screen, invite: null, messages: [], ...(leftList && { received: [] }) });
     if (leftOpen) await inviteTurn(cancelInvite);
     await arrivals[screen]?.();
   }
 
   const pairedLine = (name) => ({ key: "pair.done", params: { name } });
 
-  // The new device has nothing of ours yet: a sync running now does not make the dot full.
+  // A pairing receives nothing: there may be something to receive again.
   function paired(name, patch) {
-    edits += 1;
-    set({ ...patch, synced: false, messages: [pairedLine(name)] });
+    fresh.clear();
+    set({ ...patch, messages: [pairedLine(name)] });
   }
 
   // The invite is used up: there is nothing left to cancel.
@@ -208,8 +310,12 @@ export function createApp({ invoke, listen, confirm }) {
     async start() {
       await listen("paired", onPaired);
       await listen("data_changed", loadItems);
-      await Promise.all([loadItems(), loadPeers(), loadDevice()]);
+      await listen("peer_changed", onPeerChanged);
+      await Promise.all([loadItems(), loadPeers(), loadDevice(), loadSettings()]);
+      receiveAll();
     },
+    /** The page is visible again: what was announced meanwhile may have been lost. */
+    returned: receiveAll,
     open,
     /** To the parent screen; false on the list, which has none. */
     async back() {
@@ -223,7 +329,10 @@ export function createApp({ invoke, listen, confirm }) {
     },
     async pressSync() {
       if (state.syncing) return;
-      if (state.peers.length > 0) await sync([]);
+      if (state.peers.length > 0) {
+        set({ messages: [], received: [] });
+        await receive(undefined, { pressed: true });
+      }
       // Elsewhere the user is already in Appareils: opening it again would drop what is there.
       else if (state.screen === "list") await open("devices");
     },
@@ -244,7 +353,7 @@ export function createApp({ invoke, listen, confirm }) {
       say();
       const report = await call("shop_from_latest_plan");
       if (!report) return;
-      edited(report.items);
+      set({ items: report.items });
       const params = { added: report.added, skipped: report.skipped.length };
       say(
         params.skipped
@@ -259,14 +368,25 @@ export function createApp({ invoke, listen, confirm }) {
       const question = { key: "devices.confirm_remove", params: { name: peer.name } };
       if (!(await confirm(question.key, question.params))) return;
       const peers = await call("peer_remove", { id });
-      if (peers) set({ peers, synced: false });
+      if (peers) set({ peers, received: state.received.filter((entry) => entry.id !== id) });
     },
     async setName(name) {
       say();
       const device = await call("set_device_name", { name });
       if (device) set({ device });
     },
-    /** `text` is what was scanned or pasted; the joining device runs the first sync. */
+    setSetting(name, value) {
+      return settingsTurn(async () => {
+        say();
+        const settings = { ...state.settings, [name]: value };
+        const kept = await call("set_settings", { settings });
+        if (!kept) return;
+        const turnedOn = kept.auto_sync && !state.settings.auto_sync;
+        set({ settings: kept });
+        if (turnedOn) receiveAll();
+      });
+    },
+    /** `text` is what was scanned or pasted. */
     async join(text) {
       if (state.joining) return;
       set({ joining: true, messages: [] });
@@ -276,8 +396,6 @@ export function createApp({ invoke, listen, confirm }) {
       // A screen chosen while joining stays.
       paired(peer.name, state.screen === "join" ? { screen: "list" } : {});
       await loadPeers();
-      await running;
-      await sync([pairedLine(peer.name)]);
     },
   };
 }

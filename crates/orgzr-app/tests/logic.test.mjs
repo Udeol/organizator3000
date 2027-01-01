@@ -75,3 +75,52 @@ test("a tooltip names the key of the system, and Android has none", () => {
   assert.equal(hint("Mozilla/5.0 (X11; Linux x86_64)", "Linux x86_64"), "Ctrl+N");
   assert.equal(hint("Mozilla/5.0 (Linux; Android 16)", "Linux armv8l"), "");
 });
+
+const BOB = { id: "b", name: "B", paired_at: 1 };
+const OK = [{ ...BOB, status: "ok", changes: [] }];
+const settle = () => new Promise(setImmediate);
+
+/** An app whose `sync_now` calls stay pending: `pending` holds one resolver per call. */
+async function receiving(settings, commands = {}) {
+  const pending = [];
+  const listeners = {};
+  const app = createApp({
+    invoke: async (command, args) => {
+      if (command === "sync_now") return new Promise((resolve) => pending.push(resolve));
+      if (command === "set_settings") return args.settings;
+      return { ...answers, peers: [BOB], settings, ...commands }[command];
+    },
+    listen: async (event, handler) => (listeners[event] = handler),
+    confirm: async () => true,
+  });
+  await app.start();
+  await settle();
+  const announce = () => listeners.peer_changed({ payload: { id: BOB.id } });
+  return { app, pending, announce };
+}
+
+test("an announcement made during a reception leaves the dot hollow", async () => {
+  const { app, pending, announce } = await receiving({ auto_sync: false, sidebar_labels: false });
+  const pressed = app.pressSync();
+  await settle();
+  announce();
+  pending[0](OK);
+  await pressed;
+  assert.equal(app.state.synced, false);
+});
+
+test("turning automatic off drops the receptions that wait", async () => {
+  const { app, pending, announce } = await receiving({ auto_sync: true, sidebar_labels: false });
+  announce();
+  await app.setSetting("auto_sync", false);
+  pending[0](OK);
+  await settle();
+  assert.equal(pending.length, 1);
+  assert.equal(app.state.syncing, false);
+});
+
+test("two settings chosen at once are both kept", async () => {
+  const { app } = await receiving({ auto_sync: false, sidebar_labels: false }, { peers: [] });
+  await Promise.all([app.setSetting("sidebar_labels", true), app.setSetting("auto_sync", true)]);
+  assert.deepEqual(app.state.settings, { auto_sync: true, sidebar_labels: true });
+});
